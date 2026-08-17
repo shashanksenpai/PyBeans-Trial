@@ -1,0 +1,139 @@
+"""
+Application Settings dialog (FR-027): theme, auto-save interval,
+default project location, AI provider settings, editor preferences.
+"""
+
+from __future__ import annotations
+
+from PySide6.QtWidgets import (
+    QDialog, QFormLayout, QVBoxLayout, QHBoxLayout, QComboBox, QSpinBox,
+    QLineEdit, QPushButton, QFileDialog, QDialogButtonBox, QCheckBox,
+    QGroupBox, QLabel, QMessageBox,
+)
+
+from ...core.app_database import AppDatabase
+from ...core.settings import AppSettings, EditorPreferences
+from ...ai.provider import registry, CredentialStore, AIProviderError
+
+
+class SettingsDialog(QDialog):
+    def __init__(
+        self, settings: AppSettings, credential_store: CredentialStore,
+        app_db: AppDatabase, parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("PyBeans Settings")
+        self.setMinimumWidth(460)
+        self._settings = settings
+        self._credential_store = credential_store
+        self._app_db = app_db
+
+        # -- General ---------------------------------------------------
+        self.theme_combo = QComboBox(self)
+        self.theme_combo.addItems(["light", "dark"])
+        self.theme_combo.setCurrentText(settings.theme)
+
+        self.autosave_spin = QSpinBox(self)
+        self.autosave_spin.setRange(10, 3600)
+        self.autosave_spin.setSuffix(" sec")
+        self.autosave_spin.setValue(settings.autosave_interval_seconds)
+
+        self.default_location_edit = QLineEdit(self)
+        self.default_location_edit.setText(settings.default_project_location or "")
+        browse_btn = QPushButton("Browse…", self)
+        browse_btn.clicked.connect(self._browse_default_location)
+        location_row = QHBoxLayout()
+        location_row.addWidget(self.default_location_edit)
+        location_row.addWidget(browse_btn)
+
+        general_form = QFormLayout()
+        general_form.addRow("Theme:", self.theme_combo)
+        general_form.addRow("Auto-save interval:", self.autosave_spin)
+        general_form.addRow("Default project location:", location_row)
+        general_group = QGroupBox("General", self)
+        general_group.setLayout(general_form)
+
+        # -- Editor preferences -----------------------------------------
+        prefs = settings.editor_preferences
+        self.snap_checkbox = QCheckBox("Snap to grid", self)
+        self.snap_checkbox.setChecked(prefs.snap_to_grid)
+        self.grid_size_spin = QSpinBox(self)
+        self.grid_size_spin.setRange(1, 100)
+        self.grid_size_spin.setValue(prefs.grid_size)
+        self.guides_checkbox = QCheckBox("Show alignment guides", self)
+        self.guides_checkbox.setChecked(prefs.show_alignment_guides)
+
+        editor_form = QFormLayout()
+        editor_form.addRow(self.snap_checkbox)
+        editor_form.addRow("Grid size:", self.grid_size_spin)
+        editor_form.addRow(self.guides_checkbox)
+        editor_group = QGroupBox("Editor", self)
+        editor_group.setLayout(editor_form)
+
+        # -- AI provider ---------------------------------------------------
+        self.provider_combo = QComboBox(self)
+        self.provider_combo.addItems(registry.available())
+        self.api_key_edit = QLineEdit(self)
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_edit.setPlaceholderText("Stored securely via OS keyring, never in plain text")
+
+        ai_form = QFormLayout()
+        ai_form.addRow("Provider:", self.provider_combo)
+        ai_form.addRow("API Key:", self.api_key_edit)
+        ai_note = QLabel(
+            "NFR-012: keys are stored via your OS credential manager "
+            "(Keychain / Credential Manager / Secret Service), not in project files."
+        )
+        ai_note.setWordWrap(True)
+        ai_note.setStyleSheet("color: gray; font-size: 11px;")
+        ai_form.addRow(ai_note)
+        ai_group = QGroupBox("AI Assistant", self)
+        ai_group.setLayout(ai_form)
+
+        # -- buttons -----------------------------------------------------
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(general_group)
+        layout.addWidget(editor_group)
+        layout.addWidget(ai_group)
+        layout.addWidget(buttons)
+
+    def _browse_default_location(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "Select Default Project Location", self.default_location_edit.text())
+        if chosen:
+            self.default_location_edit.setText(chosen)
+
+    def _on_accept(self) -> None:
+        self._settings.theme = self.theme_combo.currentText()
+        self._settings.autosave_interval_seconds = self.autosave_spin.value()
+        if self.default_location_edit.text().strip():
+            self._settings.default_project_location = self.default_location_edit.text().strip()
+        self._settings.editor_preferences = EditorPreferences(
+            snap_to_grid=self.snap_checkbox.isChecked(),
+            grid_size=self.grid_size_spin.value(),
+            show_alignment_guides=self.guides_checkbox.isChecked(),
+        )
+
+        if self.api_key_edit.text().strip():
+            provider_id = self.provider_combo.currentText()
+            try:
+                self._credential_store.set_api_key(provider_id, self.api_key_edit.text().strip())
+            except AIProviderError as exc:
+                # Non-fatal: other settings still save, key just wasn't persisted.
+                QMessageBox.warning(self, "Could Not Save API Key", str(exc))
+            else:
+                # Phase 6: this is the minimum wiring needed for AIManager
+                # to ever know which provider to configure() -- the
+                # ai_configuration table already existed (SRS 9.4) but
+                # nothing wrote to it until now.
+                provider_cls = registry.get(provider_id)
+                self._app_db.upsert_ai_provider_config(
+                    provider_id, provider_cls.display_name, is_default=True,
+                )
+
+        self.accept()

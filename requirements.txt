@@ -1,0 +1,10 @@
+# Core
+PySide6>=6.7
+
+# Secure credential storage for AI API keys (NFR-012)
+keyring>=25.0
+
+# AI providers are optional and imported lazily by
+# pybeans/ai/providers/*.py -- install only the ones you plan to use:
+#   pip install anthropic   # for the Anthropic (Claude) provider
+#   pip install openai      # for the OpenAI provider
