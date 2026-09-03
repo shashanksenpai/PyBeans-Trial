@@ -31,6 +31,7 @@ from .constants import (
     RESERVED_WINDOWS_NAMES,
     DEFAULT_TARGET_FRAMEWORK,
 )
+from .pages import default_pages_data, migrate_project_data
 
 logger = logging.getLogger("pybeans.core.project")
 
@@ -180,7 +181,7 @@ class Project:
                 created_at=payload["created_at"],
                 modified_at=payload["modified_at"],
                 settings=ProjectSettings(**settings_dict),
-                data=payload.get("data", {}),
+                data=migrate_project_data(payload.get("data", {})),
                 file_format_version=payload.get("file_format_version", PROJECT_FILE_VERSION),
             )
         except (KeyError, TypeError) as exc:
@@ -208,6 +209,13 @@ class ProjectManager:
     @property
     def active_project(self) -> Project | None:
         return self._active_project
+
+    def close_project(self) -> None:
+        """Clears the active project reference without touching anything
+        on disk (Phase 8: lets the UI return to the start screen without
+        exiting PyBeans -- the caller is responsible for saving/discarding
+        unsaved changes first)."""
+        self._active_project = None
 
     # ---- FR-001 Create New Project -----------------------------------
     def create_project(
@@ -258,6 +266,7 @@ class ProjectManager:
                 created_at=timestamp,
                 modified_at=timestamp,
                 settings=settings or ProjectSettings(),
+                data=default_pages_data(),
             )
             (staging_root / PROJECT_FILE_NAME).write_text(
                 json.dumps(project.to_dict(), indent=2, ensure_ascii=False),

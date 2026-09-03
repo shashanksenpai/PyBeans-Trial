@@ -18,6 +18,10 @@ class EditorPreferences:
     snap_to_grid: bool = True
     grid_size: int = 10
     show_alignment_guides: bool = True
+    # "" means "use the active light/dark theme's default grid color"
+    # (pybeans/ui/canvas_theme.py); any other value is a user-picked
+    # "#rrggbb" override, applied via canvas_theme.set_grid_color_override().
+    grid_color: str = ""
 
 
 class AppSettings:

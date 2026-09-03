@@ -45,6 +45,14 @@ class WidgetNode:
     layout_mode: str | None = None  # None | "horizontal" | "vertical" | "grid" | "form"
     properties: dict[str, Any] = field(default_factory=dict)
     children: list["WidgetNode"] = field(default_factory=list)
+    # Phase 8 multi-page scope extension: set via the Property
+    # Inspector's nav-target combo (widget types whose signals include
+    # "clicked" only -- see widget_registry.py). None on every node from
+    # before this field existed, which from_dict()'s .get() already
+    # handles with no migration needed. codegen/python_generator.py's
+    # _property_statements() is what turns this into a real
+    # self._navigate(...) call in generated code.
+    nav_target_page_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +64,7 @@ class WidgetNode:
             "layout_mode": self.layout_mode,
             "properties": dict(self.properties),
             "children": [c.to_dict() for c in self.children],
+            "nav_target_page_id": self.nav_target_page_id,
         }
 
     @classmethod
@@ -69,6 +78,7 @@ class WidgetNode:
             visible=payload.get("visible", True),
             layout_mode=payload.get("layout_mode"),
             properties=dict(payload.get("properties", {})),
+            nav_target_page_id=payload.get("nav_target_page_id"),
         )
         node.children = [cls.from_dict(c) for c in payload.get("children", [])]
         return node

@@ -19,6 +19,7 @@ from pybeans.codegen.python_generator import (
     generate_ui_module,
     to_snake_case,
 )
+from pybeans.design import theme
 from pybeans.design.model import DesignDocument
 from pybeans.design.widget_registry import get_spec
 
@@ -212,6 +213,40 @@ class UnknownWidgetType(unittest.TestCase):
         node.widget_type = "QNoSuchWidget"
         with self.assertRaises(UnknownWidgetTypeError):
             generate_ui_module(doc)
+
+
+class TextReadability(unittest.TestCase):
+    """Phase 8: mirrors pybeans/ui/widget_factory.py's contrast-aware
+    text color fix -- see color_utils.readable_text_color."""
+
+    def _generate(self, overrides: dict) -> str:
+        doc = DesignDocument()
+        add(doc, "QPushButton", 0, 0, 80, 24, object_name="btn", overrides=overrides)
+        return generate_ui_module(doc).source
+
+    def test_no_background_emits_only_the_themed_base_stylesheet(self) -> None:
+        # Phase 8 Unit 3: QPushButton always gets the theme's default
+        # QSS now, so "no forced stylesheet" no longer holds -- what's
+        # actually being guarded is that no override block is appended
+        # when nothing was explicitly customized.
+        source = self._generate({})  # default text_color, no background_color
+        self.assertIn(f"self.btn.setStyleSheet({theme.qss_for('QPushButton')!r})", source)
+
+    def test_dark_background_with_default_text_gets_white_text(self) -> None:
+        source = self._generate({"background_color": "#222222"})
+        self.assertIn("QPushButton { color: #ffffff; background-color: #222222; }", source)
+
+    def test_light_background_with_default_text_gets_black_text(self) -> None:
+        source = self._generate({"background_color": "#f0f0f0"})
+        self.assertIn("QPushButton { color: #000000; background-color: #f0f0f0; }", source)
+
+    def test_explicit_text_color_respected_even_on_dark_background(self) -> None:
+        source = self._generate({"background_color": "#111111", "text_color": "#ff00ff"})
+        self.assertIn("QPushButton { color: #ff00ff; background-color: #111111; }", source)
+
+    def test_explicit_text_color_with_no_background_still_applies(self) -> None:
+        source = self._generate({"text_color": "#ff00ff"})
+        self.assertIn("QPushButton { color: #ff00ff; }", source)
 
 
 if __name__ == "__main__":

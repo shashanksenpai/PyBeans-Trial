@@ -13,6 +13,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..core.pages import PageEntry
 from ..core.project import Project
 from ..database.models import TableSchema
 from ..design.model import DesignDocument
@@ -25,6 +26,7 @@ logger = logging.getLogger("pybeans.codegen.service")
 __all__ = [
     "CodeGenError", "CodeGenResult", "generate_project_source",
     "CrudCodeGenResult", "generate_table_source",
+    "MultipageCodeGenResult", "generate_multipage_project_source", "resolve_page_class_names",
 ]
 
 
@@ -84,6 +86,106 @@ def generate_project_source(project: Project, document: DesignDocument) -> CodeG
         logic_file_created=logic_file_created,
         main_file_created=main_file_created,
         warnings=generated.warnings,
+    )
+
+
+@dataclass
+class MultipageCodeGenResult:
+    main_file: Path
+    registry_file: Path
+    main_file_created: bool
+    page_results: dict[str, CodeGenResult] = field(default_factory=dict)  # page_id -> its own CodeGenResult
+    warnings: list[str] = field(default_factory=list)
+
+
+def resolve_page_class_names(pages: dict[str, PageEntry]) -> dict[str, str]:
+    """
+    The exact page_id -> class_name assignment
+    generate_multipage_project_source() uses, exposed standalone so a
+    caller that needs to know which logic/<name>.py file a page maps to
+    WITHOUT regenerating code (e.g. MainWindow.action_generate_event_handler,
+    FR-014's AI-assisted handler wiring, which must patch the SAME file
+    a real generation would have written) can compute the identical
+    mapping. Deterministic given `pages` in the same order it's always
+    iterated in (dict insertion order, preserved through the JSON round
+    trip core/pages.py's storage already relies on).
+    """
+    used_class_names: set[str] = set()
+    resolved: dict[str, str] = {}
+    for page_id, page in pages.items():
+        class_name = page.codegen_identity_override or gen.derive_page_class_name(page.name, used_class_names)
+        used_class_names.add(class_name)
+        resolved[page_id] = class_name
+    return resolved
+
+
+def generate_multipage_project_source(
+    project: Project, pages: dict[str, PageEntry], start_page_id: str,
+) -> MultipageCodeGenResult:
+    """
+    Phase 8 multi-page scope extension: generate_project_source() looped
+    over every page instead of one document, plus the two files that
+    make multiple pages work as one runnable app --
+    `<project>/ui/page_registry.py` (always regenerated, like each
+    page's own ui_<name>.py) and `<project>/main.py`'s QStackedWidget
+    host (write-once, like the single-page main.py -- used for every
+    project going forward, including single-page ones, specifically so
+    it never needs touching again the first time a project grows past
+    one page).
+
+    Each page's class name comes from resolve_page_class_names() --
+    PageEntry.codegen_identity_override if migrate_project_data()
+    (core/pages.py) set one -- preserving a pre-Phase-8 project's
+    existing logic/<name>.py identity -- else
+    gen.derive_page_class_name(page.name, ...), deduplicated across
+    every page in this same call so two same-named pages still land in
+    distinct files.
+    """
+    class_names = resolve_page_class_names(pages)
+    page_name_lookup = {page_id: page.name for page_id, page in pages.items()}
+    registry_entries: list[tuple[str, str, str]] = []  # (page_name, class_name, snake_module_name)
+    page_results: dict[str, CodeGenResult] = {}
+    warnings: list[str] = []
+
+    for page_id, page in pages.items():
+        document = DesignDocument.from_dict(page.design) if page.design else DesignDocument()
+        class_name = class_names[page_id]
+
+        generated = gen.generate_ui_module(document, class_name_override=class_name, page_name_lookup=page_name_lookup)
+        snake = to_snake_case(class_name)
+        ui_class_name = f"Ui_{class_name}"
+        ui_module_name = f"ui_{snake}"
+
+        ui_file = project.root_path / "ui" / f"{ui_module_name}.py"
+        logic_file = project.root_path / "logic" / f"{snake}.py"
+
+        _atomic_write(ui_file, generated.source)
+        logic_file_created = _write_once(
+            logic_file, gen.generate_logic_module(class_name, ui_module_name, ui_class_name),
+        )
+        registry_entries.append((page.name, class_name, snake))
+        page_results[page_id] = CodeGenResult(
+            ui_file=ui_file, logic_file=logic_file, main_file=project.root_path / "main.py",
+            logic_file_created=logic_file_created, main_file_created=False, warnings=generated.warnings,
+        )
+        warnings.extend(generated.warnings)
+
+    _write_once(project.root_path / "ui" / "__init__.py", "")
+    _write_once(project.root_path / "logic" / "__init__.py", "")
+
+    registry_file = project.root_path / "ui" / "page_registry.py"
+    start_page_name = pages[start_page_id].name
+    _atomic_write(registry_file, gen.generate_page_registry_module(registry_entries, start_page_name))
+
+    main_file = project.root_path / "main.py"
+    main_file_created = _write_once(main_file, gen.generate_multipage_main_module())
+
+    for warning in warnings:
+        logger.warning(warning)
+
+    return MultipageCodeGenResult(
+        main_file=main_file, registry_file=registry_file, main_file_created=main_file_created,
+        page_results=page_results, warnings=warnings,
     )
 
 

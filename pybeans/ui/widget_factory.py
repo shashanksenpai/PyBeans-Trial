@@ -25,6 +25,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
 )
 
+from ..design import theme
+from ..design.color_utils import readable_text_color
 from ..design.widget_registry import get_spec
 
 _ALIGNMENT_MAP = {
@@ -230,12 +232,41 @@ def apply_properties(widget: QWidget, type_id: str, properties: dict[str, Any]) 
         font.setPointSize(int(properties["font_size"]))
     widget.setFont(font)
 
-    style_parts = []
-    if properties.get("text_color"):
-        style_parts.append(f"color: {properties['text_color']};")
-    if properties.get("background_color"):
-        style_parts.append(f"background-color: {properties['background_color']};")
-    if style_parts:
-        widget.setStyleSheet(" ".join(style_parts))
+    # Phase 8 readability fix: text_color used to be force-applied
+    # whenever truthy, which is nearly always (its registry default is
+    # "#000000", not empty) -- so a dark background_color paired with
+    # the untouched default rendered invisible black-on-black text.
+    # Now: an explicitly-customized text_color always wins; otherwise,
+    # if a background_color is set, pick a contrast-safe color for it;
+    # otherwise leave styling alone entirely (native/theme styling
+    # flows through, instead of always forcing black).
+    background_color = properties.get("background_color")
+    text_color = properties.get("text_color")
+    default_text_color = spec.default_properties().get("text_color")
+    customized = bool(text_color) and text_color != default_text_color
+
+    override_parts = []
+    if background_color:
+        effective_text_color = text_color if customized else readable_text_color(background_color)
+        override_parts.append(f"color: {effective_text_color};")
+        override_parts.append(f"background-color: {background_color};")
+    elif customized:
+        override_parts.append(f"color: {text_color};")
+
+    # Phase 8 Unit 3: the theme's base look for this widget type is
+    # applied first; an explicit background_color/text_color override
+    # from the Property Inspector is appended after it, scoped to the
+    # widget's own real Qt class (type(widget).__name__, not `type_id`
+    # -- QLabel_Image constructs a real QLabel) so it wins the standard
+    # CSS cascade (same selector, later declaration wins) for just
+    # `color`/`background-color` while every other themed property
+    # (border, radius, padding, ...) is left alone, and so it can never
+    # bleed into a differently-typed child widget the way an unscoped
+    # bare declaration or a `*` selector could.
+    theme_qss = theme.qss_for(type_id)
+    override_qss = f"{type(widget).__name__} {{ {' '.join(override_parts)} }}" if override_parts else ""
+    combined = f"{theme_qss}\n{override_qss}".strip()
+    if combined:
+        widget.setStyleSheet(combined)
 
     widget.setVisible(properties.get("_visible", True))

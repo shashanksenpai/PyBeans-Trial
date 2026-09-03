@@ -7,23 +7,28 @@ and the UI components listed in SRS 6.1: Menu Bar, Toolbar, Project
 Explorer, Widget Toolbox, Design Canvas, Property Inspector, Object
 Hierarchy, AI Assistant Panel, Output Console, Status Bar.
 
-Project Management (FR-001..006), the Design Canvas module
-(FR-007..012), and Code Generation (FR-017..019) are functionally
-complete here. The AI Assistant panel remains a placeholder
-(ui/panels/placeholders.py).
+All eight SRS modules are wired here: Project Management (FR-001..006),
+Design Canvas (FR-007..012), AI Assistant (FR-013..016), Code
+Generation (FR-017..019), Live Preview + Run (FR-020..021), Database
+Integration (FR-022..023), Export/Packaging (FR-024..025), and Undo/
+Redo (FR-026) -- this was the last phase built (Phase 7). Only the
+Output Console dock still uses the placeholders.py stub
+(OutputConsolePanel isn't tied to a not-yet-built SRS module, unlike
+the AI panel it originally sat alongside).
 """
 
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QKeySequence, QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
-    QInputDialog, QMainWindow, QDockWidget, QFileDialog, QMessageBox,
-    QStackedWidget, QWidget,
+    QApplication, QInputDialog, QMainWindow, QDockWidget, QFileDialog, QMessageBox,
+    QMenu, QProgressDialog, QStackedWidget, QToolButton, QWidget,
 )
 
 from .. import __version__
@@ -45,10 +50,14 @@ from ..ai.logic_patcher import (
 )
 from ..ai.provider import AIManager, CredentialStore
 from ..codegen.python_generator import derive_class_name, to_snake_case
-from ..codegen.service import CodeGenError, generate_project_source, generate_table_source
+from ..codegen.service import (
+    CodeGenError, generate_multipage_project_source, generate_table_source, resolve_page_class_names,
+)
 from ..database.manager import DatabaseError, DatabaseManager
 from ..database.models import ColumnSchema, SchemaError, TableSchema, is_crud_eligible
+from ..export.service import ExportError, build_packaging_command, export_project
 
+from . import app_icon, canvas_theme, ide_theme
 from .welcome_screen import WelcomeScreen
 from .ai_worker import AIWorker
 from .dialogs.new_project_dialog import NewProjectDialog
@@ -62,11 +71,14 @@ from .panels.widget_toolbox import WidgetToolboxPanel
 from .panels.property_inspector import PropertyInspectorPanel
 from .panels.object_hierarchy import ObjectHierarchyPanel
 from .panels.design_canvas import DesignCanvasPanel
+from .panels.pages_panel import PagesPanel
 from .panels.placeholders import OutputConsolePanel
 from .preview import PreviewWindow
 from .run_manager import ApplicationRunner
 
+from ..core.pages import PageEntry, default_pages_data, pages_from_data
 from ..design.model import DesignDocument, DesignError
+from ..design.undo_stack import UndoStack
 from ..design.widget_registry import CONTAINER_TYPES
 
 logger = logging.getLogger("pybeans.ui.main_window")
@@ -91,6 +103,9 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("PyBeans")
+        icon = app_icon.load_icon()
+        if icon is not None:
+            self.setWindowIcon(icon)
         self.resize(1400, 900)
 
         # -- backing services --------------------------------------------
@@ -129,16 +144,34 @@ class MainWindow(QMainWindow):
         self.database_panel = DatabasePanel(self)
         self.property_inspector = PropertyInspectorPanel(self)
         self.object_hierarchy = ObjectHierarchyPanel(self)
+        self.pages_panel = PagesPanel(self)
         self.ai_panel = AIAssistantPanel(self)
         self.output_console = OutputConsolePanel(self)
 
-        self._add_dock("Project Explorer", self.project_explorer, Qt.DockWidgetArea.LeftDockWidgetArea)
-        self._add_dock("Widget Toolbox", self.widget_toolbox, Qt.DockWidgetArea.LeftDockWidgetArea)
-        self._add_dock("Database", self.database_panel, Qt.DockWidgetArea.LeftDockWidgetArea)
-        self._add_dock("Property Inspector", self.property_inspector, Qt.DockWidgetArea.RightDockWidgetArea)
-        self._add_dock("Object Hierarchy", self.object_hierarchy, Qt.DockWidgetArea.RightDockWidgetArea)
+        self._workspace_docks = [
+            self._add_dock("Project Explorer", self.project_explorer, Qt.DockWidgetArea.LeftDockWidgetArea),
+            self._add_dock("Widget Toolbox", self.widget_toolbox, Qt.DockWidgetArea.LeftDockWidgetArea),
+            self._add_dock("Database", self.database_panel, Qt.DockWidgetArea.LeftDockWidgetArea),
+            self._add_dock("Pages", self.pages_panel, Qt.DockWidgetArea.LeftDockWidgetArea),
+            self._add_dock("Property Inspector", self.property_inspector, Qt.DockWidgetArea.RightDockWidgetArea),
+            self._add_dock("Object Hierarchy", self.object_hierarchy, Qt.DockWidgetArea.RightDockWidgetArea),
+        ]
         self._ai_panel_dock = self._add_dock("AI Assistant", self.ai_panel, Qt.DockWidgetArea.RightDockWidgetArea)
         self._output_console_dock = self._add_dock("Output Console", self.output_console, Qt.DockWidgetArea.BottomDockWidgetArea)
+        self._workspace_docks.extend([self._ai_panel_dock, self._output_console_dock])
+
+        # Phase 8 (per direct feedback, two rounds running: these docks
+        # are meaningless on the landing page, and even inside the
+        # workspace all seven at once read as clutter): every workspace
+        # dock starts--and stays--hidden until the user opts in. Each
+        # dock's own toggleViewAction() is exposed through both the
+        # &View menu and the toolbar's "View" button (_build_toolbar())
+        # so re-showing one is always one click away; a handful of
+        # actions (Run Application, Generate Code) also self-reveal the
+        # one dock they report through (e.g. Output Console) as a
+        # progressive-disclosure convenience, not a re-opt-out of this.
+        for dock in self._workspace_docks:
+            dock.hide()
 
         # route app logging into the console dock
         logging.getLogger("pybeans").addHandler(_QtLogHandler(self.output_console))
@@ -155,15 +188,51 @@ class MainWindow(QMainWindow):
         self._runner.finished.connect(self._on_run_finished)
         self._runner.launch_failed.connect(self._on_run_launch_failed)
 
+        # -- Package Application (Phase 7, FR-025) -- a second, independent
+        # ApplicationRunner instance so a long-running PyInstaller build
+        # can never be confused with (or blocked by) Run Application.
+        self._packager = ApplicationRunner(self)
+        self._packager.output_line.connect(self.output_console.append_line)
+        self._packager.output_line.connect(self._on_package_output_for_progress)
+        self._packager.finished.connect(self._on_package_finished)
+        self._packager.launch_failed.connect(self._on_package_launch_failed)
+        self._package_progress: QProgressDialog | None = None  # Phase 8: shown while packaging runs
+
+        # -- Undo/Redo (Phase 7, FR-026) -- whole-document snapshot stack.
+        # See design/undo_stack.py's docstring for why a snapshot model
+        # (vs. per-operation commands) was chosen. Phase 8: undo history
+        # is now per-page (self._undo_stacks), not project-wide -- a
+        # shared stack would let Ctrl+Z after switching pages restore
+        # the WRONG page's design. self.undo_stack is re-pointed at the
+        # active page's own UndoStack instance in _load_page(); every
+        # other self.undo_stack.* call site is unaffected since only
+        # the reference target changes.
+        self.undo_stack = UndoStack()
+        self._undo_stacks: dict[str, UndoStack] = {}
+        self._current_page_id: str | None = None
+        self._restoring_document = False  # guards against re-recording our own undo/redo restores
+        self._undo_commit_timer = QTimer(self)
+        self._undo_commit_timer.setSingleShot(True)
+        self._undo_commit_timer.setInterval(500)
+        self._undo_commit_timer.timeout.connect(self._commit_undo_snapshot)
+
         # -- Design Canvas <-> Object Hierarchy <-> Property Inspector ----
         # (FR-007..012: selection and edits stay in sync across all three)
         self.design_canvas.selection_changed.connect(self._on_canvas_selection_changed)
         self.design_canvas.document_changed.connect(self._on_document_changed)
         self.design_canvas.geometry_committed.connect(self._schedule_preview_refresh)
+        self.design_canvas.geometry_committed.connect(self._schedule_undo_commit)
         self.object_hierarchy.node_selected.connect(self._on_hierarchy_selection_changed)
         self.object_hierarchy.reparented.connect(self.design_canvas.reparent_item)
         self.property_inspector.node_changed.connect(self._on_property_changed)
         self.project_explorer.file_double_clicked.connect(self._on_project_file_double_clicked)
+
+        # -- Pages (Phase 8 multi-page scope extension, core/pages.py) ----
+        self.pages_panel.page_activated.connect(self._switch_to_page)
+        self.pages_panel.page_add_requested.connect(self.action_add_page)
+        self.pages_panel.page_delete_requested.connect(self.action_delete_page)
+        self.pages_panel.page_renamed.connect(self.action_rename_page)
+        self.pages_panel.set_start_page_requested.connect(self.action_set_start_page)
 
         # -- AI Assistant (Phase 6, FR-013..016) --------------------------
         self.ai_panel.generate_ui_requested.connect(self.action_generate_ui_from_prompt)
@@ -202,13 +271,15 @@ class MainWindow(QMainWindow):
         self._act_save = self._add_action(file_menu, "&Save Project", "Ctrl+S", self.action_save_project)
         self._act_save_as = self._add_action(file_menu, "Save &As…", "Ctrl+Shift+S", self.action_save_project_as)
         file_menu.addSeparator()
+        self._act_close_project = self._add_action(file_menu, "&Close Project", "Ctrl+Shift+W", self.action_close_project)
+        file_menu.addSeparator()
         self._act_settings = self._add_action(file_menu, "&Settings…", None, self.action_open_settings)
         file_menu.addSeparator()
         self._add_action(file_menu, "E&xit", "Ctrl+Q", self.close)
 
         edit_menu = menu_bar.addMenu("&Edit")
-        self._act_undo = self._add_action(edit_menu, "&Undo", QKeySequence.StandardKey.Undo, self._not_yet_implemented)
-        self._act_redo = self._add_action(edit_menu, "&Redo", QKeySequence.StandardKey.Redo, self._not_yet_implemented)
+        self._act_undo = self._add_action(edit_menu, "&Undo", QKeySequence.StandardKey.Undo, self.action_undo)
+        self._act_redo = self._add_action(edit_menu, "&Redo", QKeySequence.StandardKey.Redo, self.action_redo)
 
         code_menu = menu_bar.addMenu("&Code")
         self._act_generate_code = self._add_action(code_menu, "&Generate Code", "Ctrl+G", self.action_generate_code)
@@ -225,6 +296,13 @@ class MainWindow(QMainWindow):
         self._act_run_app = self._add_action(run_menu, "Run &Application", "F5", self.action_run_application)
         self._act_stop_app = self._add_action(run_menu, "&Stop Application", "Shift+F5", self.action_stop_application)
         self._act_stop_app.setEnabled(False)
+
+        export_menu = menu_bar.addMenu("&Export")
+        self._act_export_project = self._add_action(export_menu, "&Export Project…", None, self.action_export_project)
+        export_menu.addSeparator()
+        self._act_package_app = self._add_action(export_menu, "&Package Application", None, self.action_package_application)
+        self._act_stop_package = self._add_action(export_menu, "Stop &Packaging", None, self.action_stop_packaging)
+        self._act_stop_package.setEnabled(False)
 
         ai_menu = menu_bar.addMenu("&AI")
         self._add_action(ai_menu, "Show AI Assistant &Panel", None, self._show_ai_panel)
@@ -248,31 +326,74 @@ class MainWindow(QMainWindow):
 
     def _build_toolbar(self) -> None:
         toolbar = self.addToolBar("Main")
+        self._main_toolbar = toolbar
         toolbar.setMovable(False)
         toolbar.addAction(self._act_new)
         toolbar.addAction(self._act_open)
         toolbar.addAction(self._act_save)
+        toolbar.addSeparator()
+        toolbar.addAction(self._act_close_project)
         toolbar.addSeparator()
         toolbar.addAction(self._act_undo)
         toolbar.addAction(self._act_redo)
         toolbar.addSeparator()
         toolbar.addAction(self._act_run_app)
         toolbar.addAction(self._act_stop_app)
+        toolbar.addSeparator()
+
+        # Phase 8 (per direct feedback: the workspace docks all start
+        # hidden now -- see __init__/_show_workspace() -- so this is
+        # the "ribbon" affordance for re-showing them, alongside the
+        # equivalent &View menu entries built in _build_menu_bar()).
+        self._panels_button = QToolButton(toolbar)
+        self._panels_button.setText("View")
+        self._panels_button.setToolTip("Show or hide workspace panels")
+        self._panels_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        panels_menu = QMenu(self._panels_button)
+        for dock in self._workspace_docks:
+            panels_menu.addAction(dock.toggleViewAction())
+        self._panels_button.setMenu(panels_menu)
+        toolbar.addWidget(self._panels_button)
 
     def _set_project_actions_enabled(self, enabled: bool) -> None:
         actions = (
-            self._act_save, self._act_save_as, self._act_undo, self._act_redo,
+            self._act_save, self._act_save_as, self._act_close_project,
             self._act_generate_code, self._act_live_preview, self._act_run_app,
             self._act_new_database, self._act_new_table, self._act_generate_crud,
+            self._act_export_project, self._act_package_app,
         )
         for action in actions:
             action.setEnabled(enabled)
+        if not enabled:
+            self._act_undo.setEnabled(False)
+            self._act_redo.setEnabled(False)
 
     def _show_welcome(self) -> None:
         self.central_stack.setCurrentWidget(self.welcome_screen)
+        # Phase 8 (per direct feedback: "the ribbon part is not
+        # required at the landing page... needed only when at
+        # workspace"): the menu bar and toolbar aren't needed on the
+        # landing page at all -- its own New/Open Project buttons
+        # already cover those, and hiding them reclaims that vertical
+        # space for the page itself. apply_landing_chrome() is kept as
+        # a defensive no-visible-effect fallback (see its docstring)
+        # in case either is ever shown again while landing is active.
+        self.menuBar().setVisible(False)
+        self._main_toolbar.setVisible(False)
+        ide_theme.apply_landing_chrome(self.menuBar(), self._main_toolbar, self.statusBar())
 
     def _show_workspace(self) -> None:
         self.central_stack.setCurrentWidget(self.design_canvas)
+        self.menuBar().setVisible(True)
+        self._main_toolbar.setVisible(True)
+        ide_theme.clear_landing_chrome(self.menuBar(), self._main_toolbar, self.statusBar())
+        # Phase 8 (per direct feedback): the workspace tool docks
+        # (Project Explorer, Widget Toolbox, Database, Property
+        # Inspector, Object Hierarchy, AI Assistant, Output Console)
+        # stay hidden here too -- they used to be force-shown on every
+        # project open, which is exactly the clutter that was reported.
+        # The user opts in per-dock via the View menu/toolbar button
+        # instead (see _build_menu_bar()/_build_toolbar()).
 
     # ------------------------------------------------------------------
     # FR-001 Create New Project
@@ -335,16 +456,121 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Project '{project.name}' opened at {project.root_path}", 5000)
         self._set_project_actions_enabled(True)
 
-        design_payload = project.data.get("design")
-        document = DesignDocument.from_dict(design_payload) if design_payload else DesignDocument()
-        self.design_canvas.load_document(document)
-        self.object_hierarchy.set_document(document)
-        self.property_inspector.set_selection(document, [])
+        # Phase 8 multi-page scope extension: project.data["pages"]/
+        # ["start_page_id"] are always present here -- Project.from_dict()
+        # runs every loaded project's data through migrate_project_data()
+        # (core/pages.py), and create_project() seeds a fresh project
+        # with default_pages_data() directly, so there's always at least
+        # one valid page to open.
+        self._undo_stacks = {}
+        self._load_page(project.data["start_page_id"])
+        self._refresh_pages_panel()
 
         self._show_workspace()
         self.app_db.add_recent_project(project.root_path, project.name)
         self._refresh_recent_projects()
         self._autosave_timer.start()
+
+    def _refresh_pages_panel(self) -> None:
+        project = self.project_manager.active_project
+        if project is None:
+            return
+        names = {page_id: page.name for page_id, page in pages_from_data(project.data).items()}
+        self.pages_panel.set_pages(names, project.data.get("start_page_id"), self._current_page_id)
+        self.property_inspector.set_page_choices(names)
+
+    def _load_page(self, page_id: str) -> None:
+        """Loads `page_id`'s design into the canvas/hierarchy/inspector
+        and points self.undo_stack at that page's own history --
+        creating a fresh one, seeded from the just-loaded document, the
+        first time this page is visited this session; a page visited
+        again later keeps whatever history it already accumulated."""
+        project = self.project_manager.active_project
+        page_payload = project.data["pages"][page_id]
+        design_payload = page_payload.get("design")
+        document = DesignDocument.from_dict(design_payload) if design_payload else DesignDocument()
+
+        self._current_page_id = page_id
+        self._restoring_document = True
+        try:
+            self.design_canvas.load_document(document)
+            self.object_hierarchy.set_document(document)
+            self.property_inspector.set_selection(document, [])
+        finally:
+            self._restoring_document = False
+
+        undo_stack = self._undo_stacks.get(page_id)
+        if undo_stack is None:
+            undo_stack = UndoStack()
+            undo_stack.reset(document.to_dict())
+            self._undo_stacks[page_id] = undo_stack
+        self.undo_stack = undo_stack
+        self._update_undo_redo_actions()
+
+    def _switch_to_page(self, page_id: str) -> None:
+        if page_id == self._current_page_id:
+            return
+        self._flush_pending_undo_commit()
+        self._sync_design_to_project()
+        self._load_page(page_id)
+        self._refresh_pages_panel()
+        self._schedule_preview_refresh()
+
+    # ------------------------------------------------------------------
+    # Phase 8 multi-page scope extension (core/pages.py)
+    # ------------------------------------------------------------------
+    def action_add_page(self) -> None:
+        project = self.project_manager.active_project
+        if project is None:
+            return
+        existing_names = {page.name for page in pages_from_data(project.data).values()}
+        base_name, n = "New Page", 1
+        name = base_name
+        while name in existing_names:
+            n += 1
+            name = f"{base_name} {n}"
+
+        page_id = uuid.uuid4().hex[:12]
+        project.data["pages"][page_id] = PageEntry(name=name, design=DesignDocument().to_dict()).to_dict()
+        self._switch_to_page(page_id)
+
+    def action_delete_page(self, page_id: str) -> None:
+        project = self.project_manager.active_project
+        if project is None or page_id not in project.data["pages"]:
+            return
+        if len(project.data["pages"]) <= 1:
+            QMessageBox.warning(self, "Delete Page", "A project must have at least one page.")
+            return
+        page_name = project.data["pages"][page_id]["name"]
+        reply = QMessageBox.question(
+            self, "Delete Page", f"Delete page '{page_name}'? This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        del project.data["pages"][page_id]
+        self._undo_stacks.pop(page_id, None)
+        if project.data.get("start_page_id") == page_id:
+            project.data["start_page_id"] = next(iter(project.data["pages"]))
+        if self._current_page_id == page_id:
+            self._current_page_id = None  # force _load_page to treat the fallback as a real switch
+            self._load_page(project.data["start_page_id"])
+        self._refresh_pages_panel()
+
+    def action_rename_page(self, page_id: str, new_name: str) -> None:
+        project = self.project_manager.active_project
+        if project is None or page_id not in project.data["pages"]:
+            return
+        project.data["pages"][page_id]["name"] = new_name
+        self._refresh_pages_panel()
+
+    def action_set_start_page(self, page_id: str) -> None:
+        project = self.project_manager.active_project
+        if project is None or page_id not in project.data["pages"]:
+            return
+        project.data["start_page_id"] = page_id
+        self._refresh_pages_panel()
 
     # ------------------------------------------------------------------
     # FR-003 Save / Save As
@@ -373,31 +599,89 @@ class MainWindow(QMainWindow):
             return
         self._on_project_activated(new_project)
 
-    def _sync_design_to_project(self) -> None:
+    def action_close_project(self) -> None:
+        """Phase 8 (per direct feedback: there was no way back to the
+        landing page once a project was open): returns to the start
+        screen without exiting PyBeans, after the same save-or-discard
+        prompt closeEvent() already uses for app exit."""
         project = self.project_manager.active_project
-        if project is not None and self.design_canvas.document is not None:
-            project.data["design"] = self.design_canvas.document.to_dict()
+        if project is None:
+            return
+        self._sync_design_to_project()
+        reply = QMessageBox.question(
+            self, "Save Before Closing?",
+            f"Save changes to '{project.name}' before returning to the start screen?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if reply == QMessageBox.StandardButton.Cancel:
+            return
+        if reply == QMessageBox.StandardButton.Save:
+            try:
+                self.project_manager.save_project()
+            except ProjectError as exc:
+                QMessageBox.critical(self, "Save Failed", str(exc))
+                return
+
+        if self._preview_window is not None:
+            self._preview_window.hide()
+        self._runner.stop()
+        self._packager.stop()
+        self._autosave_timer.stop()
+        self.project_manager.close_project()
+        self.setWindowTitle("PyBeans")
+        self._set_project_actions_enabled(False)
+        self._show_welcome()
+        self._refresh_recent_projects()
+
+    def _sync_design_to_project(self) -> None:
+        """Writes the canvas's live document back into the CURRENTLY
+        ACTIVE page's own project.data["pages"][page_id]["design"]
+        (Phase 8 multi-page scope extension) -- every caller of this
+        method keeps working unchanged since the canvas always holds
+        whichever page _load_page()/_switch_to_page() last loaded."""
+        project = self.project_manager.active_project
+        if project is not None and self.design_canvas.document is not None and self._current_page_id is not None:
+            project.data["pages"][self._current_page_id]["design"] = self.design_canvas.document.to_dict()
 
     # ------------------------------------------------------------------
     # FR-017/FR-018/FR-019 Code Generation
     # ------------------------------------------------------------------
-    def action_generate_code(self) -> None:
-        project = self.project_manager.active_project
-        document = self.design_canvas.document
-        if project is None or document is None:
-            return
+    def _generate_all_pages_source(self, project):
+        """Phase 8 multi-page scope extension: regenerates every page's
+        ui_<name>.py/logic/<name>.py plus ui/page_registry.py and
+        main.py's QStackedWidget host (see codegen/service.py's
+        generate_multipage_project_source). Shared by every action that
+        needs current-on-disk generated code -- Generate Code, Run
+        Application, Export, Package -- so a change on one page is
+        never silently missing from a run/export triggered while a
+        different page happens to be the one open on canvas.
+        Returns None (having already shown the error dialog) on
+        CodeGenError."""
         self._sync_design_to_project()
         try:
-            result = generate_project_source(project, document)
+            result = generate_multipage_project_source(
+                project, pages_from_data(project.data), project.data["start_page_id"],
+            )
         except CodeGenError as exc:
             QMessageBox.critical(self, "Code Generation Failed", str(exc))
-            return
-
+            return None
         for warning in result.warnings:
             logger.warning(warning)
+        return result
 
-        detail = "new logic file created" if result.logic_file_created else "logic file unchanged"
-        self.statusBar().showMessage(f"Generated {result.ui_file.name} ({detail}).", 5000)
+    def action_generate_code(self) -> None:
+        project = self.project_manager.active_project
+        if project is None or self.design_canvas.document is None:
+            return
+        result = self._generate_all_pages_source(project)
+        if result is None:
+            return
+
+        page_count = len(result.page_results)
+        new_logic_count = sum(1 for r in result.page_results.values() if r.logic_file_created)
+        detail = f"{new_logic_count} new logic file(s)" if new_logic_count else "logic unchanged"
+        self.statusBar().showMessage(f"Generated {page_count} page(s) ({detail}).", 5000)
 
     # ------------------------------------------------------------------
     # FR-022/FR-023 Database Integration
@@ -604,7 +888,14 @@ class MainWindow(QMainWindow):
         except DesignError:
             return
 
-        class_name = derive_class_name(document)
+        # Phase 8: derive_class_name(document) would always say
+        # "MainWindow" (every DesignDocument.root defaults to that
+        # object_name) -- the ACTIVE PAGE's real class name (and thus
+        # its actual logic/<name>.py file) must come from the same
+        # resolution generate_multipage_project_source() uses, or this
+        # could silently patch a different page's logic file.
+        class_names = resolve_page_class_names(pages_from_data(project.data))
+        class_name = class_names.get(self._current_page_id) or derive_class_name(document)
         snake = to_snake_case(class_name)
         logic_file = project.root_path / "logic" / f"{snake}.py"
         if not logic_file.is_file():
@@ -765,17 +1056,15 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def action_run_application(self) -> None:
         project = self.project_manager.active_project
-        document = self.design_canvas.document
-        if project is None or document is None:
+        if project is None or self.design_canvas.document is None:
             return
-        self._sync_design_to_project()
-        try:
-            result = generate_project_source(project, document)
-        except CodeGenError as exc:
-            QMessageBox.critical(self, "Code Generation Failed", str(exc))
+        # Phase 8: the FULL multi-page app is (re)generated and run here
+        # (not just the active page's document) so page-to-page
+        # navigation wired via the Property Inspector's Navigation
+        # group can actually be exercised end-to-end -- Live Preview
+        # stays single-page/fast-iteration on purpose (action_live_preview).
+        if self._generate_all_pages_source(project) is None:
             return
-        for warning in result.warnings:
-            logger.warning(warning)
 
         self._output_console_dock.show()
         self._output_console_dock.raise_()
@@ -798,6 +1087,137 @@ class MainWindow(QMainWindow):
         self._act_run_app.setEnabled(True)
         self._act_stop_app.setEnabled(False)
         QMessageBox.critical(self, "Run Failed", message)
+
+    # ------------------------------------------------------------------
+    # FR-024 Export Project / FR-025 Package Application
+    # ------------------------------------------------------------------
+    def action_export_project(self) -> None:
+        project = self.project_manager.active_project
+        if project is None or self.design_canvas.document is None:
+            return
+        # UC-015 <<include>> UC-010: ensure code is current -- every
+        # page, per Phase 8, not just the one open on canvas.
+        if self._generate_all_pages_source(project) is None:
+            return
+
+        chosen_dir = QFileDialog.getExistingDirectory(
+            self, "Export Project — Choose Destination", str(project.root_path.parent),
+        )
+        if not chosen_dir:
+            return
+        destination = Path(chosen_dir)
+
+        overwrite = False
+        if destination.exists() and any(destination.iterdir()):
+            reply = QMessageBox.question(
+                self, "Export Project",
+                f"'{destination}' is not empty. Overwrite its contents?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+            overwrite = True
+
+        # Phase 8: export is a synchronous filesystem copy with no
+        # granular per-file progress signal from export_project() --
+        # an indeterminate (busy) bar is the honest thing to show
+        # rather than a fabricated percentage. No cancel button: a
+        # copy interrupted mid-way would leave a half-written
+        # destination, which is worse than just waiting it out.
+        progress = QProgressDialog(f"Exporting to {destination}…", None, 0, 0, self)
+        progress.setWindowTitle("Export Project")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        try:
+            result = export_project(project, destination, overwrite=overwrite)
+        except ExportError as exc:
+            progress.close()
+            QMessageBox.critical(self, "Export Failed", str(exc))
+            return
+        progress.close()
+
+        self.app_db.record_export(project.root_path, result.destination, "export")
+        self.statusBar().showMessage(f"Exported project to {result.destination}.", 6000)
+
+    def action_package_application(self) -> None:
+        project = self.project_manager.active_project
+        if project is None or self.design_canvas.document is None:
+            return
+        if self._packager.is_running():
+            return
+        if self._generate_all_pages_source(project) is None:
+            return
+        try:
+            program, arguments, working_dir = build_packaging_command(project)
+        except ExportError as exc:
+            QMessageBox.critical(self, "Package Application Failed", str(exc))
+            return
+
+        self._output_console_dock.show()
+        self._output_console_dock.raise_()
+        self.output_console.append_line(f"--- Packaging {project.name} (this can take a while) ---")
+        self._act_package_app.setEnabled(False)
+        self._act_stop_package.setEnabled(True)
+
+        # Phase 8: PyInstaller's own stdout has no clean percentage,
+        # so this is indeterminate too -- but unlike Export, packaging
+        # already streams real progress *text* (PyInstaller's stage
+        # messages) via output_line, so the dialog's label is kept
+        # live-updated with the latest line rather than a static
+        # message. Cancel is wired to the real Stop Packaging action
+        # (safe here, unlike mid-copy Export -- terminating a
+        # subprocess is exactly what Stop Packaging already does).
+        self._package_progress = QProgressDialog(f"Packaging {project.name}…", "Cancel", 0, 0, self)
+        self._package_progress.setWindowTitle("Package Application")
+        self._package_progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._package_progress.setMinimumDuration(0)
+        self._package_progress.canceled.connect(self.action_stop_packaging)
+        self._package_progress.show()
+
+        self._packager.start(working_dir, program=program, arguments=arguments)
+
+    def action_stop_packaging(self) -> None:
+        self._packager.stop()
+
+    def _on_package_output_for_progress(self, line: str) -> None:
+        if self._package_progress is not None and line.strip():
+            self._package_progress.setLabelText(line.strip()[-200:])
+
+    def _close_package_progress(self) -> None:
+        # Real Qt behavior, not a hypothetical: QProgressDialog.close()
+        # unconditionally emits `canceled` too (confirmed by inspection
+        # -- closing programmatically, not just clicking Cancel, flips
+        # wasCanceled() and fires the signal). Disconnect first so a
+        # *successful* packaging run doesn't spuriously re-invoke
+        # action_stop_packaging() on an already-finished process --
+        # harmless (ApplicationRunner.stop() no-ops when nothing is
+        # running) but semantically wrong to fire on a success path.
+        if self._package_progress is not None:
+            self._package_progress.canceled.disconnect(self.action_stop_packaging)
+            self._package_progress.close()
+            self._package_progress = None
+
+    def _on_package_finished(self, exit_code: int) -> None:
+        self._close_package_progress()
+        self.output_console.append_line(f"--- Packaging exited with code {exit_code} ---")
+        self._act_package_app.setEnabled(True)
+        self._act_stop_package.setEnabled(False)
+        project = self.project_manager.active_project
+        if exit_code == 0 and project is not None:
+            dist_dir = project.root_path / "dist"
+            self.app_db.record_export(project.root_path, dist_dir, "package")
+            self.statusBar().showMessage(f"Packaged application to {dist_dir}.", 6000)
+        else:
+            self.statusBar().showMessage(f"Packaging failed (exit code {exit_code}) -- see Output Console.", 6000)
+
+    def _on_package_launch_failed(self, message: str) -> None:
+        self._close_package_progress()
+        self.output_console.append_line(f"--- {message} ---")
+        self._act_package_app.setEnabled(True)
+        self._act_stop_package.setEnabled(False)
+        QMessageBox.critical(self, "Package Application Failed", message)
 
     # ------------------------------------------------------------------
     # FR-004 Auto Save
@@ -826,6 +1246,19 @@ class MainWindow(QMainWindow):
             self.design_canvas.set_grid_size(prefs.grid_size)
             self.design_canvas.set_snap_enabled(prefs.snap_to_grid)
             self._configure_ai_provider()
+            self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        """Re-applies the IDE chrome + canvas theme live after Settings
+        is accepted (Phase 8) -- app.py's run() does the equivalent at
+        startup, before a QApplication instance is reachable here."""
+        theme = self.app_settings.theme
+        app = QApplication.instance()
+        if app is not None:
+            ide_theme.apply_ide_theme(app, theme)
+        canvas_theme.set_theme(theme)
+        canvas_theme.set_grid_color_override(self.app_settings.editor_preferences.grid_color)
+        self.design_canvas.scene.update()
 
     def action_about(self) -> None:
         QMessageBox.about(
@@ -835,8 +1268,70 @@ class MainWindow(QMainWindow):
             f"Built on PySide6.",
         )
 
-    def _not_yet_implemented(self) -> None:
-        self.statusBar().showMessage("This feature lands with the Code Generation / AI phase.", 4000)
+    # ------------------------------------------------------------------
+    # FR-026 Undo / Redo
+    # ------------------------------------------------------------------
+    def action_undo(self) -> None:
+        self._flush_pending_undo_commit()
+        payload = self.undo_stack.undo()
+        if payload is None:
+            return
+        self._restore_document_snapshot(payload)
+        self.statusBar().showMessage("Undo.", 2000)
+
+    def action_redo(self) -> None:
+        self._flush_pending_undo_commit()
+        payload = self.undo_stack.redo()
+        if payload is None:
+            return
+        self._restore_document_snapshot(payload)
+        self.statusBar().showMessage("Redo.", 2000)
+
+    def _restore_document_snapshot(self, payload: dict) -> None:
+        document = DesignDocument.from_dict(payload)
+        self._restoring_document = True
+        try:
+            self.design_canvas.load_document(document)
+            self.object_hierarchy.set_document(document)
+            self.property_inspector.set_selection(document, [])
+        finally:
+            self._restoring_document = False
+        self._schedule_preview_refresh()
+        self._update_undo_redo_actions()
+
+    def _schedule_undo_commit(self) -> None:
+        """
+        Debounced so a burst of edits (e.g. every keystroke in a
+        multiline_text Property Inspector field -- see
+        PropertyInspectorPanel._make_property_field's QTextEdit case)
+        collapses into one undo step instead of one per keystroke.
+        Real single commits (drag-release, spinbox editingFinished,
+        etc.) already only fire once, so this just adds a small,
+        unnoticeable delay for them.
+        """
+        if self._restoring_document:
+            return  # our own undo()/redo()/project-load restore, not a new edit
+        self._undo_commit_timer.start()
+
+    def _flush_pending_undo_commit(self) -> None:
+        """Commits any pending debounced edit immediately, so undo()/redo()
+        always navigates from a snapshot that matches the canvas's actual
+        current state -- otherwise a Ctrl+Z pressed within the debounce
+        window would skip past the just-made edit instead of undoing it."""
+        if self._undo_commit_timer.isActive():
+            self._undo_commit_timer.stop()
+            self._commit_undo_snapshot()
+
+    def _commit_undo_snapshot(self) -> None:
+        document = self.design_canvas.document
+        if document is None:
+            return
+        self.undo_stack.push(document.to_dict())
+        self._update_undo_redo_actions()
+
+    def _update_undo_redo_actions(self) -> None:
+        self._act_undo.setEnabled(self.undo_stack.can_undo)
+        self._act_redo.setEnabled(self.undo_stack.can_redo)
 
     # ------------------------------------------------------------------
     # Design Canvas <-> Object Hierarchy <-> Property Inspector sync
@@ -869,6 +1364,7 @@ class MainWindow(QMainWindow):
     def _on_document_changed(self) -> None:
         self.object_hierarchy.refresh()
         self._schedule_preview_refresh()
+        self._schedule_undo_commit()
 
     def _on_project_file_double_clicked(self, path: str) -> None:
         """Opens a Project Explorer file with the OS's default handler --
@@ -887,6 +1383,7 @@ class MainWindow(QMainWindow):
         elif kind == "name":
             self.object_hierarchy.refresh()
         self._schedule_preview_refresh()
+        self._schedule_undo_commit()
 
     def _refresh_recent_projects(self) -> None:
         entries = self.app_db.get_recent_projects()
@@ -931,4 +1428,5 @@ class MainWindow(QMainWindow):
         if self._preview_window is not None:
             self._preview_window.hide()
         self._runner.shutdown()
+        self._packager.shutdown()
         event.accept()

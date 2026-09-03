@@ -24,6 +24,8 @@ from PySide6.QtGui import QColor
 from ...design.model import DesignDocument, WidgetNode, DesignError
 from ...design.widget_registry import get_spec, PropertySpec, WIDGET_REGISTRY
 
+_NAV_TARGET_NONE_LABEL = "(None)"
+
 
 class PropertyInspectorPanel(QWidget):
     """
@@ -39,6 +41,7 @@ class PropertyInspectorPanel(QWidget):
         self._document: DesignDocument | None = None
         self._node: WidgetNode | None = None
         self._updating = False  # guards against feedback loops while populating fields
+        self._page_choices: dict[str, str] = {}  # page_id -> name, for the Navigation group's combo
 
         self._empty_label = QLabel("No widget selected.")
         self._empty_label.setStyleSheet("color: gray; font-style: italic; padding: 12px;")
@@ -62,6 +65,15 @@ class PropertyInspectorPanel(QWidget):
         self._field_widgets: dict[str, QWidget] = {}
 
     # ------------------------------------------------------------------
+    def set_page_choices(self, pages: dict[str, str]) -> None:
+        """Phase 8 multi-page scope extension: MainWindow calls this
+        whenever the project's pages change so the Navigation group's
+        combo (shown only for "clicked"-capable widget types) always
+        offers the current page list."""
+        self._page_choices = dict(pages)
+        if self._node is not None:
+            self._rebuild_form()
+
     def set_selection(self, document: DesignDocument, node_ids: list[str]) -> None:
         self._document = document
         if len(node_ids) != 1:
@@ -101,6 +113,8 @@ class PropertyInspectorPanel(QWidget):
             spec = get_spec(node.widget_type) if node.widget_type in WIDGET_REGISTRY else None
             if spec is not None and spec.property_specs:
                 self._form_layout.addWidget(self._build_properties_group(node, spec.property_specs))
+            if spec is not None and "clicked" in spec.signals:
+                self._form_layout.addWidget(self._build_navigation_group(node))
             if spec is not None and spec.signals:
                 self._form_layout.addWidget(self._build_signals_group(spec.signals))
         finally:
@@ -142,6 +156,26 @@ class PropertyInspectorPanel(QWidget):
             field = self._make_property_field(spec, value)
             self._field_widgets[f"prop:{spec.name}"] = field
             form.addRow(f"{spec.name.replace('_', ' ').title()}:", field)
+        return group
+
+    def _build_navigation_group(self, node: WidgetNode) -> QGroupBox:
+        """Phase 8 multi-page scope extension: narrowly one field, one
+        signal ("clicked" only) -- this is deliberately NOT a general
+        event-handler system (that's FR-014's AI-assisted
+        ai/logic_patcher.py path); it just lets a button switch pages
+        without needing AI-generated code for the single most common
+        multi-page interaction."""
+        group = QGroupBox("Navigation", self)
+        form = QFormLayout(group)
+        combo = QComboBox(self)
+        combo.addItem(_NAV_TARGET_NONE_LABEL, None)
+        for page_id, name in self._page_choices.items():
+            combo.addItem(name, page_id)
+        current_index = combo.findData(node.nav_target_page_id)
+        combo.setCurrentIndex(current_index if current_index >= 0 else 0)
+        combo.currentIndexChanged.connect(lambda _index: self._on_nav_target_changed(combo))
+        self._field_widgets["nav_target_page_id"] = combo
+        form.addRow("On Click, Go To:", combo)
         return group
 
     def _build_signals_group(self, signals: tuple[str, ...]) -> QGroupBox:
@@ -220,6 +254,12 @@ class PropertyInspectorPanel(QWidget):
             field.setText(self._node.object_name)  # revert on invalid/duplicate name
             return
         self.node_changed.emit(self._node.node_id, "name")
+
+    def _on_nav_target_changed(self, combo: QComboBox) -> None:
+        if self._updating or self._node is None:
+            return
+        self._node.nav_target_page_id = combo.currentData()
+        self.node_changed.emit(self._node.node_id, "navigation")
 
     def _on_geometry_changed(self, key: str) -> None:
         if self._updating or self._node is None:

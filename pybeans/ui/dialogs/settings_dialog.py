@@ -5,15 +5,19 @@ default project location, AI provider settings, editor preferences.
 
 from __future__ import annotations
 
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDialog, QFormLayout, QVBoxLayout, QHBoxLayout, QComboBox, QSpinBox,
-    QLineEdit, QPushButton, QFileDialog, QDialogButtonBox, QCheckBox,
+    QLineEdit, QPushButton, QFileDialog, QColorDialog, QDialogButtonBox, QCheckBox,
     QGroupBox, QLabel, QMessageBox,
 )
 
 from ...core.app_database import AppDatabase
 from ...core.settings import AppSettings, EditorPreferences
 from ...ai.provider import registry, CredentialStore, AIProviderError
+from .. import canvas_theme
+
+_CUSTOM_GRID_COLOR_LABEL = "Custom…"
 
 
 class SettingsDialog(QDialog):
@@ -63,10 +67,18 @@ class SettingsDialog(QDialog):
         self.guides_checkbox = QCheckBox("Show alignment guides", self)
         self.guides_checkbox.setChecked(prefs.show_alignment_guides)
 
+        self.grid_color_combo = QComboBox(self)
+        self.grid_color_combo.addItems(list(canvas_theme.GRID_COLOR_PRESETS))
+        self.grid_color_combo.addItem(_CUSTOM_GRID_COLOR_LABEL)
+        self._custom_grid_color = ""
+        self.grid_color_combo.setCurrentIndex(self._initial_grid_color_index(prefs.grid_color))
+        self.grid_color_combo.currentTextChanged.connect(self._on_grid_color_choice_changed)
+
         editor_form = QFormLayout()
         editor_form.addRow(self.snap_checkbox)
         editor_form.addRow("Grid size:", self.grid_size_spin)
         editor_form.addRow(self.guides_checkbox)
+        editor_form.addRow("Grid color:", self.grid_color_combo)
         editor_group = QGroupBox("Editor", self)
         editor_group.setLayout(editor_form)
 
@@ -108,6 +120,38 @@ class SettingsDialog(QDialog):
         if chosen:
             self.default_location_edit.setText(chosen)
 
+    def _initial_grid_color_index(self, saved_grid_color: str) -> int:
+        """Which combo entry matches the already-saved grid_color: a
+        preset if it's an exact hex match, "Custom..." (with the swatch
+        remembered) if it's a value the presets don't cover, else the
+        first entry ("Theme Default") for an empty/never-set value."""
+        preset_names = list(canvas_theme.GRID_COLOR_PRESETS)
+        if not saved_grid_color:
+            return 0
+        for index, name in enumerate(preset_names):
+            if canvas_theme.GRID_COLOR_PRESETS[name].lower() == saved_grid_color.lower():
+                return index
+        self._custom_grid_color = saved_grid_color
+        return len(preset_names)  # the "Custom…" entry, added right after the presets
+
+    def _on_grid_color_choice_changed(self, text: str) -> None:
+        if text != _CUSTOM_GRID_COLOR_LABEL:
+            return
+        initial = QColor(self._custom_grid_color) if self._custom_grid_color else canvas_theme.current().GRID_COLOR
+        color = QColorDialog.getColor(initial, self, "Choose Grid Color")
+        if color.isValid():
+            self._custom_grid_color = color.name()
+        elif not self._custom_grid_color:
+            # Cancelled with nothing picked yet -- don't leave "Custom…"
+            # selected with no actual color behind it.
+            self.grid_color_combo.setCurrentIndex(0)
+
+    def _selected_grid_color(self) -> str:
+        choice = self.grid_color_combo.currentText()
+        if choice == _CUSTOM_GRID_COLOR_LABEL:
+            return self._custom_grid_color
+        return canvas_theme.GRID_COLOR_PRESETS[choice]
+
     def _on_accept(self) -> None:
         self._settings.theme = self.theme_combo.currentText()
         self._settings.autosave_interval_seconds = self.autosave_spin.value()
@@ -117,6 +161,7 @@ class SettingsDialog(QDialog):
             snap_to_grid=self.snap_checkbox.isChecked(),
             grid_size=self.grid_size_spin.value(),
             show_alignment_guides=self.guides_checkbox.isChecked(),
+            grid_color=self._selected_grid_color(),
         )
 
         if self.api_key_edit.text().strip():

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from PySide6.QtWidgets import QApplication
 
 from pybeans.core.app_database import AppDatabase
-from pybeans.core.settings import AppSettings
+from pybeans.core.settings import AppSettings, EditorPreferences
 from pybeans.ui.dialogs.settings_dialog import SettingsDialog
 
 _app = QApplication.instance() or QApplication([])
@@ -58,6 +58,41 @@ class SettingsDialogTests(unittest.TestCase):
 
         self.assertEqual(self.credential_store.calls, [])
         self.assertIsNone(self.app_db.get_default_ai_provider())
+
+    def test_accept_with_dark_theme_persists_to_app_settings(self) -> None:
+        # Phase 8: AppSettings.theme was write-only from here until
+        # ui/ide_theme.py + ui/canvas_theme.py gave it a real reader --
+        # confirm the write side still works.
+        dialog = SettingsDialog(self.app_settings, self.credential_store, self.app_db)
+        dialog.theme_combo.setCurrentText("dark")
+
+        dialog._on_accept()
+
+        self.assertEqual(self.app_settings.theme, "dark")
+
+    def test_accept_with_a_grid_color_preset_persists_its_hex(self) -> None:
+        dialog = SettingsDialog(self.app_settings, self.credential_store, self.app_db)
+        dialog.grid_color_combo.setCurrentText("Ocean Blue")
+
+        dialog._on_accept()
+
+        self.assertEqual(self.app_settings.editor_preferences.grid_color, "#2f6fed")
+
+    def test_accept_with_theme_default_persists_empty_string(self) -> None:
+        dialog = SettingsDialog(self.app_settings, self.credential_store, self.app_db)
+        dialog.grid_color_combo.setCurrentText("Ocean Blue")
+        dialog.grid_color_combo.setCurrentText("Theme Default")
+
+        dialog._on_accept()
+
+        self.assertEqual(self.app_settings.editor_preferences.grid_color, "")
+
+    def test_reopening_with_a_saved_custom_color_preselects_custom(self) -> None:
+        self.app_settings.editor_preferences = EditorPreferences(grid_color="#123456")
+        dialog = SettingsDialog(self.app_settings, self.credential_store, self.app_db)
+
+        self.assertEqual(dialog.grid_color_combo.currentText(), "Custom…")
+        self.assertEqual(dialog._custom_grid_color, "#123456")
 
 
 if __name__ == "__main__":

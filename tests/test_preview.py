@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
+from pybeans.design import theme
 from pybeans.design.model import DesignDocument
 from pybeans.design.widget_registry import get_spec
 from pybeans.ui.preview import PreviewWindow
@@ -42,6 +43,17 @@ class PreviewWindowRender(unittest.TestCase):
         button = window.findChild(QPushButton)
         self.assertIsNotNone(button)
         self.assertEqual(button.text(), "Click me")
+
+    def test_refresh_applies_the_default_theme(self) -> None:
+        # Phase 8 Unit 3: Preview execs the same generated setup_ui()
+        # text a real app would run, so the theme reaches it with no
+        # preview.py code of its own -- confirm that's actually true.
+        window = PreviewWindow()
+        window.refresh(make_document())
+
+        self.assertEqual(window._content.styleSheet(), theme.FORM_QSS)
+        button = window.findChild(QPushButton)
+        self.assertIn(theme.ACCENT, button.styleSheet())
 
     def test_bad_widget_type_shows_error_without_raising(self) -> None:
         doc = make_document()

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pybeans.codegen.service import generate_project_source
 from pybeans.core.project import Project, ProjectSettings
+from pybeans.design import theme
 from pybeans.design.model import DesignDocument
 from pybeans.design.widget_registry import get_spec
 
@@ -51,6 +52,18 @@ class GenerateProjectSource(unittest.TestCase):
         self.assertTrue(result.main_file.is_file())
         self.assertTrue(result.logic_file_created)
         self.assertTrue(result.main_file_created)
+
+    def test_main_file_seeds_the_default_theme(self) -> None:
+        # Phase 8 Unit 3.
+        result = generate_project_source(self.project, make_document())
+        main_source = result.main_file.read_text(encoding="utf-8")
+        self.assertIn("app.setStyleSheet(", main_source)
+        self.assertIn("QToolTip", main_source)
+
+    def test_ui_file_seeds_the_form_background(self) -> None:
+        result = generate_project_source(self.project, make_document())
+        ui_source = result.ui_file.read_text(encoding="utf-8")
+        self.assertIn(theme.FORM_QSS, ui_source)
 
     def test_regeneration_preserves_hand_edited_logic_file(self) -> None:
         result = generate_project_source(self.project, make_document())

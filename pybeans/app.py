@@ -11,7 +11,10 @@ import time
 
 from PySide6.QtWidgets import QApplication
 
+from .core.app_database import AppDatabase
 from .core.constants import APP_NAME, APP_ORG, STARTUP_BUDGET_SECONDS, LOG_SUBDIR, app_data_dir
+from .core.settings import AppSettings
+from .ui import app_icon, canvas_theme, hover_glow, ide_theme
 from .ui.main_window import MainWindow
 
 logger = logging.getLogger("pybeans.app")
@@ -49,6 +52,16 @@ def run() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(APP_ORG)
+
+    app_settings = AppSettings(AppDatabase())
+    theme = app_settings.theme
+    ide_theme.apply_ide_theme(app, theme)
+    canvas_theme.set_theme(theme)
+    canvas_theme.set_grid_color_override(app_settings.editor_preferences.grid_color)
+    hover_glow.install(app)
+    icon = app_icon.load_icon()
+    if icon is not None:
+        app.setWindowIcon(icon)
 
     window = MainWindow()
     window.show()

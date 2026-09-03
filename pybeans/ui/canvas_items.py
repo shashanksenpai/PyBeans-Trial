@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from ..design.model import WidgetNode
 from ..design.alignment import snap_to_grid
-from .canvas_theme import SELECTION_COLOR, HANDLE_FILL_COLOR, NESTING_INDICATOR_COLOR
+from . import canvas_theme
 
 HANDLE_SIZE = 8.0        # visual size of the drawn handle square
 HANDLE_HIT_SIZE = 16.0   # larger hit-test tolerance -- 8px was too small a target for a
@@ -122,6 +122,22 @@ class DesignWidgetItem(QGraphicsProxyWidget):
 
         inner_widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setWidget(inner_widget)
+        # Phase 8 Unit 3: QGraphicsProxyWidget.resize()/setGeometry()
+        # clamps up to effectiveSizeHint(Qt::MinimumSize), which for a
+        # wrapped widget falls back to the widget's own
+        # minimumSizeHint() -- e.g. a themed QPushButton's QSS padding
+        # can push that hint above a small explicit width, silently
+        # growing the widget past the geometry the user/WidgetNode
+        # actually asked for (found via a real regression: a 100x30
+        # button became 110x30 on canvas once QPushButton got QSS
+        # padding). Setting the *proxy's own* minimum size to zero --
+        # a QGraphicsWidget-level property, distinct from (and NOT the
+        # same no-op as) the wrapped QWidget's own minimumSize() --
+        # is what actually removes the floor: this tool's core WYSIWYG
+        # guarantee is that the exact geometry set on a WidgetNode is
+        # always what the canvas shows, regardless of what a theme's
+        # QSS does to the wrapped widget's own size hint.
+        self.setMinimumSize(0, 0)
         # ItemIsMovable/ItemIsSelectable are still set (harmless, and other
         # code queries flags()), but their *default* click-to-select and
         # drag-to-move behavior never actually fires: QGraphicsProxyWidget
@@ -248,9 +264,10 @@ class DesignWidgetItem(QGraphicsProxyWidget):
     def paint(self, painter, option: QStyleOptionGraphicsItem, widget=None) -> None:
         super().paint(painter, option, widget)
         rect = QRectF(0, 0, self.size().width(), self.size().height())
+        palette = canvas_theme.current()
 
         if self.isSelected():
-            pen = QPen(SELECTION_COLOR, 1.5, Qt.PenStyle.DashLine)
+            pen = QPen(palette.SELECTION_COLOR, 1.5, Qt.PenStyle.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
@@ -261,14 +278,14 @@ class DesignWidgetItem(QGraphicsProxyWidget):
             # doesn't draw a second, redundant set.
             scene = self.scene()
             if scene is None or len(scene.selectedItems()) <= 1:
-                painter.setPen(QPen(SELECTION_COLOR))
-                painter.setBrush(QBrush(HANDLE_FILL_COLOR))
+                painter.setPen(QPen(palette.SELECTION_COLOR))
+                painter.setBrush(QBrush(palette.HANDLE_FILL_COLOR))
                 for handle_rect in self._handle_rects().values():
                     painter.drawRect(handle_rect)
         elif self.parentItem() is not None:
             # FR-012: subtle outline so nested widgets read as "contained"
             # without having to open the Object Hierarchy panel.
-            painter.setPen(QPen(NESTING_INDICATOR_COLOR, 1, Qt.PenStyle.DotLine))
+            painter.setPen(QPen(palette.NESTING_INDICATOR_COLOR, 1, Qt.PenStyle.DotLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
 
@@ -474,13 +491,14 @@ class GroupBoundingBoxItem(QGraphicsItem):
         return self._rect.adjusted(-m, -m, m, m)
 
     def paint(self, painter, option: QStyleOptionGraphicsItem, widget=None) -> None:
-        pen = QPen(SELECTION_COLOR, 1.5, Qt.PenStyle.DashLine)
+        palette = canvas_theme.current()
+        pen = QPen(palette.SELECTION_COLOR, 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(self._rect)
 
-        painter.setPen(QPen(SELECTION_COLOR))
-        painter.setBrush(QBrush(HANDLE_FILL_COLOR))
+        painter.setPen(QPen(palette.SELECTION_COLOR))
+        painter.setBrush(QBrush(palette.HANDLE_FILL_COLOR))
         for handle_rect in handle_rects_for_size(self._rect.width(), self._rect.height()).values():
             painter.drawRect(handle_rect)
 

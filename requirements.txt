@@ -8,3 +8,8 @@ keyring>=25.0
 # pybeans/ai/providers/*.py -- install only the ones you plan to use:
 #   pip install anthropic   # for the Anthropic (Claude) provider
 #   pip install openai      # for the OpenAI provider
+
+# Package Application (FR-025) is optional and invoked as a subprocess
+# (`python -m PyInstaller ...`), not imported -- install only if you
+# plan to use Export > Package Application:
+#   pip install pyinstaller

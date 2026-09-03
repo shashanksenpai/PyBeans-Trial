@@ -29,10 +29,7 @@ from ...design.alignment import compute_alignment_snap, Rect, snap_to_grid
 from ...design.layout_engine import apply_layout, SUPPORTED_MODES
 from ..widget_factory import create_widget_instance, apply_properties
 from ..canvas_items import DesignWidgetItem, GroupBoundingBoxItem
-from ..canvas_theme import (
-    CANVAS_BACKGROUND_COLOR, FORM_BACKGROUND_COLOR, FORM_BORDER_COLOR,
-    GRID_COLOR, GRID_COLOR_ACTIVE, GUIDE_COLOR, DROP_HIGHLIGHT_BORDER_COLOR, DROP_HIGHLIGHT_FILL_COLOR,
-)
+from .. import canvas_theme
 
 logger = logging.getLogger("pybeans.ui.design_canvas")
 
@@ -51,17 +48,18 @@ class _CanvasScene(QGraphicsScene):
         self.drag_active = False  # more visible dotted grid while dragging/resizing
 
     def drawBackground(self, painter: QPainter, rect: QRectF) -> None:
-        painter.fillRect(rect, CANVAS_BACKGROUND_COLOR)
+        palette = canvas_theme.current()
+        painter.fillRect(rect, palette.CANVAS_BACKGROUND_COLOR)
         form_rect = QRectF(0, 0, self._panel.document.root.width, self._panel.document.root.height) if self._panel.document else QRectF()
-        painter.fillRect(form_rect, FORM_BACKGROUND_COLOR)
-        painter.setPen(QPen(FORM_BORDER_COLOR))
+        painter.fillRect(form_rect, palette.FORM_BACKGROUND_COLOR)
+        painter.setPen(QPen(palette.FORM_BORDER_COLOR))
         painter.drawRect(form_rect)
 
         if self.show_grid and self.grid_size > 0:
             if self.drag_active:
-                painter.setPen(QPen(GRID_COLOR_ACTIVE, 1, Qt.PenStyle.DotLine))
+                painter.setPen(QPen(canvas_theme.grid_color_active(), 1, Qt.PenStyle.DotLine))
             else:
-                painter.setPen(QPen(GRID_COLOR))
+                painter.setPen(QPen(canvas_theme.grid_color()))
             left = int(rect.left()) - (int(rect.left()) % self.grid_size)
             top = int(rect.top()) - (int(rect.top()) % self.grid_size)
             x = left
@@ -337,10 +335,15 @@ class DesignCanvasPanel(QWidget):
         )
         if self._drop_highlight is None:
             self._drop_highlight = QGraphicsRectItem()
-            self._drop_highlight.setPen(QPen(DROP_HIGHLIGHT_BORDER_COLOR, 2))
-            self._drop_highlight.setBrush(QBrush(DROP_HIGHLIGHT_FILL_COLOR))
             self._drop_highlight.setZValue(-1)  # below widget items, above the grid background
             self.scene.addItem(self._drop_highlight)
+        # Re-applied every call (not just on first creation) so a live
+        # theme switch doesn't leave a stale color baked into an
+        # already-created highlight item -- cheap, this only runs on
+        # drag-over events, not every paint.
+        palette = canvas_theme.current()
+        self._drop_highlight.setPen(QPen(palette.DROP_HIGHLIGHT_BORDER_COLOR, 2))
+        self._drop_highlight.setBrush(QBrush(palette.DROP_HIGHLIGHT_FILL_COLOR))
         self._drop_highlight.setRect(rect)
         self._drop_highlight.setVisible(True)
 
@@ -567,12 +570,13 @@ class DesignCanvasPanel(QWidget):
         self._clear_guides()
         if self.document is None:
             return
+        guide_color = canvas_theme.current().GUIDE_COLOR
         for g in guides:
             if g.orientation == "vertical":
                 line = QGraphicsLineItem(g.position, -40, g.position, self.document.root.height + 40)
             else:
                 line = QGraphicsLineItem(-40, g.position, self.document.root.width + 40, g.position)
-            line.setPen(QPen(GUIDE_COLOR, 1, Qt.PenStyle.DashLine))
+            line.setPen(QPen(guide_color, 1, Qt.PenStyle.DashLine))
             line.setZValue(1000)
             self.scene.addItem(line)
             self._guide_items.append(line)

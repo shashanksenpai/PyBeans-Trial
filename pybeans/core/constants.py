@@ -18,7 +18,12 @@ APP_ORG = "PyBeansProject"
 # BR-004: project config file is auto-generated, human-readable, and
 # version-controllable -> plain JSON, not a binary/pickle format.
 PROJECT_FILE_NAME = "project.pybeans.json"
-PROJECT_FILE_VERSION = 1
+# Phase 8 scope extension: v2 adds project.data["pages"]/["start_page_id"]
+# (core/pages.py) alongside the old single project.data["design"] a v1
+# file used. Bumped so an older PyBeans build opening a v2 file at least
+# hits the existing version-mismatch path instead of silently mishandling
+# the new shape -- migrate_project_data() is what upgrades v1 -> v2 data.
+PROJECT_FILE_VERSION = 2
 
 # BR-003: every project gets this directory structure on creation.
 PROJECT_SUBDIRS = (

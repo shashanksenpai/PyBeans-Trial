@@ -48,6 +48,8 @@ import keyword
 import re
 from dataclasses import dataclass, field
 
+from ..design import theme
+from ..design.color_utils import readable_text_color
 from ..design.layout_engine import DEFAULT_MARGIN, DEFAULT_SPACING
 from ..design.model import DesignDocument, WidgetNode
 from ..design.widget_registry import get_spec
@@ -157,6 +159,12 @@ class _GenContext:
     needs_qtime: bool = False
     needs_qdatetime: bool = False
     warnings: list[str] = field(default_factory=list)
+    # Phase 8 multi-page scope extension: page_id -> display name, used
+    # only to resolve a WidgetNode.nav_target_page_id into the page name
+    # a generated _navigate(...) call should pass. Empty for a
+    # single-page generation (nav-target emission is then simply never
+    # reachable, since there's no page to resolve).
+    page_name_lookup: dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------
@@ -321,15 +329,53 @@ def _property_statements(node: WidgetNode, ident: str, ctx: _GenContext) -> list
             lines.append(f"font.setPointSize({int(font_size)})")
         lines.append(f"{ref}.setFont(font)")
 
+    # Phase 8 readability fix: mirrors widget_factory.py's
+    # apply_properties() exactly, so canvas/preview and generated code
+    # render identically. See that function's comment for the "why" --
+    # text_color used to be force-emitted whenever truthy (its
+    # registry default is "#000000", not empty), producing invisible
+    # black-on-black text whenever only background_color was set.
     text_color = props.get("text_color")
     background_color = props.get("background_color")
-    if text_color or background_color:
-        parts = []
-        if text_color:
-            parts.append(f"color: {text_color};")
-        if background_color:
-            parts.append(f"background-color: {background_color};")
-        lines.append(f"{ref}.setStyleSheet({' '.join(parts)!r})")
+    default_text_color = get_spec(wt).default_properties().get("text_color")
+    customized = bool(text_color) and text_color != default_text_color
+
+    override_parts = []
+    if background_color:
+        effective_text_color = text_color if customized else readable_text_color(background_color)
+        override_parts.append(f"color: {effective_text_color};")
+        override_parts.append(f"background-color: {background_color};")
+    elif customized:
+        override_parts.append(f"color: {text_color};")
+
+    # Phase 8 Unit 3: same theme-then-override cascade as
+    # widget_factory.py's apply_properties() -- see that function's
+    # comment for the full reasoning. `_qt_class_name(wt)` (not `wt`
+    # itself) scopes the override to the widget's real Qt class, e.g.
+    # QLabel_Image -> QLabel, matching how widget_factory.py resolves
+    # it via type(widget).__name__ on the live instance.
+    theme_qss = theme.qss_for(wt)
+    qt_class = _qt_class_name(wt)
+    override_qss = f"{qt_class} {{ {' '.join(override_parts)} }}" if override_parts else ""
+    combined = f"{theme_qss}\n{override_qss}".strip()
+    if combined:
+        lines.append(f"{ref}.setStyleSheet({combined!r})")
+
+    # Phase 8 multi-page scope extension: a "clicked" widget with a
+    # nav_target_page_id wired via the Property Inspector gets one
+    # guarded page-switch connection. The `getattr(self, "_navigate",
+    # None) and ...` guard is load-bearing, not defensive style: Live
+    # Preview instantiates Ui_{class}() on its own, separately from the
+    # real page instance main.py's QStackedWidget host constructs and
+    # injects `_navigate` onto -- so `self` here never has `_navigate`
+    # in Preview, making this a safe no-op there, and a real page
+    # switch in the generated app.
+    if node.nav_target_page_id and "clicked" in get_spec(wt).signals:
+        target_name = ctx.page_name_lookup.get(node.nav_target_page_id)
+        if target_name is not None:
+            lines.append(
+                f'{ref}.clicked.connect(lambda: getattr(self, "_navigate", None) and self._navigate({target_name!r}))'
+            )
 
     return lines
 
@@ -508,12 +554,42 @@ def derive_class_name(document: DesignDocument) -> str:
     return _safe_identifier(document.root.object_name, set(), fallback="Form")
 
 
-def generate_ui_module(document: DesignDocument) -> GeneratedModule:
+def derive_page_class_name(page_name: str, used: set[str]) -> str:
+    """
+    Phase 8 multi-page scope extension: a page's codegen class name
+    derives from the PAGE's own name, not derive_class_name()'s
+    document.root.object_name -- every DesignDocument's root defaults
+    to object_name="MainWindow" (design/model.py), which would collide
+    across every page's document unless the user manually renamed each
+    page's root widget. `used` is shared across every page in one
+    generation pass so two same-named pages still get distinct classes,
+    exactly like _safe_identifier already guarantees for widget idents.
+    A page migrated from a pre-Phase-8 single-document project does NOT
+    use this -- it keeps its original derive_class_name() identity via
+    PageEntry.codegen_identity_override (core/pages.py) so its existing
+    logic/<name>.py is never orphaned.
+    """
+    return _safe_identifier(page_name, used, fallback="Page")
+
+
+def generate_ui_module(
+    document: DesignDocument,
+    class_name_override: str | None = None,
+    page_name_lookup: dict[str, str] | None = None,
+) -> GeneratedModule:
     """
     FR-017/FR-018: turn a DesignDocument into the generated "Ui_" class
-    source. Pure function of `document` -- same input always produces
-    byte-identical output (FR-019 relies on this for clean regeneration
-    diffs).
+    source. Pure function of `document` (plus the two optional params)
+    -- same inputs always produce byte-identical output (FR-019 relies
+    on this for clean regeneration diffs).
+
+    `class_name_override`/`page_name_lookup` are the Phase 8 multi-page
+    hooks: a page's class name comes from derive_page_class_name() (or
+    a migrated page's preserved identity) rather than the document's
+    own root.object_name, and `page_name_lookup` resolves any
+    WidgetNode.nav_target_page_id into the target page's name for the
+    generated _navigate(...) call. Both default to single-page,
+    pre-Phase-8 behavior when omitted.
     """
     root = document.root
 
@@ -523,19 +599,24 @@ def generate_ui_module(document: DesignDocument) -> GeneratedModule:
         except KeyError as exc:
             raise UnknownWidgetTypeError(str(exc)) from exc
 
-    class_name = derive_class_name(document)
+    class_name = class_name_override or derive_class_name(document)
 
     used_idents: set[str] = set()
     idents: dict[str, str] = {}
     for node in document.all_nodes():
         idents[node.node_id] = _safe_identifier(node.object_name, used_idents, fallback="widget")
 
-    ctx = _GenContext(idents=idents, used_idents=used_idents)
+    ctx = _GenContext(idents=idents, used_idents=used_idents, page_name_lookup=page_name_lookup or {})
     ctx.qt_widgets.add("QWidget")
 
     body: list[str] = [
         f"form.setObjectName({root.object_name!r})",
         f"form.resize({round(root.width)}, {round(root.height)})",
+        # Phase 8 Unit 3: the form/window's own themed background --
+        # also what makes Live Preview pick up the theme automatically,
+        # since preview.py execs this same generated setup_ui() text
+        # against a real form widget rather than running main.py.
+        f"form.setStyleSheet({theme.FORM_QSS!r})",
         "",
     ]
 
@@ -663,7 +744,103 @@ from logic.{snake_name} import {class_name}
 
 def main() -> int:
     app = QApplication(sys.argv)
+    app.setStyleSheet({theme.APP_QSS!r})
     window = {class_name}()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def generate_page_registry_module(pages: list[tuple[str, str, str]], start_page_name: str) -> str:
+    """
+    Phase 8 multi-page scope extension: the always-regenerated lookup
+    table the multi-page main.py's QStackedWidget host reads at
+    startup. `pages` is (page_name, class_name, snake_module_name)
+    tuples in page order. Isolating this into its own always-
+    regenerated file is what lets main.py itself stay write-once even
+    as pages are added, renamed, or removed -- only this file (and
+    each page's own ui_<name>.py) changes on a later "Generate Code".
+    """
+    lines: list[str] = [
+        '"""',
+        "Page registry for the generated multi-page application.",
+        "",
+        "DO NOT EDIT THIS FILE BY HAND -- it is fully regenerated every time",
+        "you regenerate code and always reflects the project's current set",
+        "of pages. main.py imports PAGE_CLASSES/START_PAGE from here and",
+        "never needs to change as pages are added, renamed, or removed.",
+        '"""',
+        "from __future__ import annotations",
+        "",
+    ]
+    for _, class_name, snake_name in pages:
+        lines.append(f"from logic.{snake_name} import {class_name}")
+    lines.append("")
+    lines.append("PAGE_CLASSES = {")
+    for page_name, class_name, _ in pages:
+        lines.append(f"    {page_name!r}: {class_name},")
+    lines.append("}")
+    lines.append(f"START_PAGE = {start_page_name!r}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def generate_multipage_main_module() -> str:
+    """
+    Phase 8 multi-page scope extension: a generic QStackedWidget-in-
+    QMainWindow host, written once (like generate_main_module()) so
+    startup customization survives regeneration. Used for every new
+    project going forward -- including single-page ones -- specifically
+    so main.py never needs touching again the first time a project
+    grows from 1 page to 2: it reads PAGE_CLASSES/START_PAGE from
+    ui/page_registry.py (always regenerated) rather than hardcoding a
+    page count or a specific class name.
+    """
+    return f'''"""
+Entry point for the generated application.
+
+Created once by PyBeans and never overwritten -- customize QApplication
+setup here as needed. Pages come from ui/page_registry.py (always
+regenerated), so adding/renaming/removing a page never requires
+touching this file.
+"""
+from __future__ import annotations
+
+import sys
+
+from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget
+
+from ui.page_registry import PAGE_CLASSES, START_PAGE
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._stack = QStackedWidget(self)
+        self.setCentralWidget(self._stack)
+        self._pages = {{}}
+        for name, page_cls in PAGE_CLASSES.items():
+            page = page_cls()
+            page._navigate = self.navigate_to
+            self._stack.addWidget(page)
+            self._pages[name] = page
+        self.navigate_to(START_PAGE)
+
+    def navigate_to(self, name: str) -> None:
+        page = self._pages.get(name)
+        if page is not None:
+            self._stack.setCurrentWidget(page)
+            self.setWindowTitle(page.windowTitle() or name)
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setStyleSheet({theme.APP_QSS!r})
+    window = MainWindow()
     window.show()
     return app.exec()
 

@@ -8,6 +8,16 @@ Unlike Live Preview (preview.py, FR-020, in-process/no disk I/O), Run
 exercises the actual on-disk project -- including hand-written
 logic/<name>.py -- so it needs a real, independently-killable OS
 process rather than an in-process exec().
+
+ApplicationRunner also backs Package Application (FR-025): its
+`program`/`arguments` parameters default to `main.py` under
+`sys.executable` (Run's original, only use), but main_window.py reuses
+this same class to run PyInstaller for packaging too, rather than
+duplicating this file's buffered-line-splitting / Windows
+console-window-hiding / terminate-then-kill-grace-period logic in a
+second class -- FR-025's "packaging progress shall be displayed" and
+"packaging failures shall provide diagnostic information" are exactly
+what this class already gives Run Application for free.
 """
 
 from __future__ import annotations
@@ -25,7 +35,10 @@ _CREATE_NO_WINDOW = 0x08000000
 
 
 class ApplicationRunner(QObject):
-    """Wraps a single QProcess running a generated project's main.py."""
+    """Wraps a single QProcess running an external program, streaming its
+    output line-by-line. Defaults to `sys.executable main.py` (Run
+    Application's use); pass `program`/`arguments` to run something else
+    (Package Application's PyInstaller invocation)."""
 
     output_line = Signal(str)
     finished = Signal(int)       # exit code
@@ -36,20 +49,25 @@ class ApplicationRunner(QObject):
         self._process: QProcess | None = None
         self._stdout_buf = ""
         self._stderr_buf = ""
+        self._launch_description = ""  # for the launch_failed message
 
     def is_running(self) -> bool:
         return self._process is not None and self._process.state() != QProcess.ProcessState.NotRunning
 
-    def start(self, project_root: Path) -> None:
+    def start(self, working_directory: Path, program: str | None = None, arguments: list[str] | None = None) -> None:
         if self.is_running():
             return
         self._stdout_buf = ""
         self._stderr_buf = ""
 
+        resolved_program = program or sys.executable
+        resolved_arguments = list(arguments) if arguments is not None else ["main.py"]
+        self._launch_description = f"{resolved_program} {' '.join(resolved_arguments)} in {working_directory}"
+
         process = QProcess(self)
-        process.setProgram(sys.executable)
-        process.setArguments(["main.py"])
-        process.setWorkingDirectory(str(project_root))
+        process.setProgram(resolved_program)
+        process.setArguments(resolved_arguments)
+        process.setWorkingDirectory(str(working_directory))
 
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONIOENCODING", "utf-8")
@@ -126,7 +144,7 @@ class ApplicationRunner(QObject):
         process = self._process
         if error != QProcess.ProcessError.FailedToStart or process is None:
             return  # other error kinds (Crashed, etc.) are reported via _on_finished's exit status
-        message = f"Failed to launch {sys.executable} main.py in {process.workingDirectory()}"
+        message = f"Failed to launch {self._launch_description}"
         logger.error(message)
         self._process = None
         process.deleteLater()
