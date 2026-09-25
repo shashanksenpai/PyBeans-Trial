@@ -13,3 +13,10 @@ keyring>=25.0
 # (`python -m PyInstaller ...`), not imported -- install only if you
 # plan to use Export > Package Application:
 #   pip install pyinstaller
+
+# Phase 9: the browser-based (React) design canvas's backend API --
+# see pybeans/server/. Runs alongside the PySide6 desktop app, reusing
+# the same framework-agnostic pybeans/design, pybeans/core, etc.
+fastapi>=0.115
+uvicorn>=0.30
+httpx>=0.28

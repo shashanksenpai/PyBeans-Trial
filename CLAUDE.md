@@ -210,6 +210,39 @@ AI-powered low-code Python GUI builder targeting PySide6. Full spec: @docs/PROJE
   the landing page via `main_window._show_welcome()`, with
   `apply_landing_chrome()` kept only as a defensive fallback for any
   code path that shows them while still on the welcome screen.
+- `pybeans/server/` (Phase 9, new, zero PySide6 imports) — a FastAPI
+  backend for the browser-based React design canvas, running alongside
+  the desktop app. `session.py`'s `ProjectSession` is the non-UI
+  counterpart to `MainWindow`'s project/page/undo lifecycle (parallel
+  implementation, not shared — `main_window.py` itself is untouched);
+  `routes/*.py` are thin wrappers calling `ProjectSession`, which
+  itself calls `ProjectManager`/`DesignDocument`/`UndoStack`/
+  `pages_from_data` directly, the same calls `MainWindow` makes.
+  `app.py`'s `create_app()` builds a fresh app + fresh session per call
+  (so tests get isolation via `TestClient` with no shared state) and
+  mounts `frontend/dist/` (once built) last, so it never shadows
+  `/api/*`. `python -m pybeans.server` binds `127.0.0.1` only — no
+  auth, single local user, same machine as the desktop app.
+- `frontend/` (Phase 9, new, sibling to `pybeans/` — kept out of Python
+  packaging entirely) — Vite + React + TypeScript. `src/api/client.ts`
+  is typed fetch wrappers 1:1 over `pybeans/server/routes/*.py`;
+  `src/lib/alignment.ts` is a direct port of `design/alignment.py`
+  (kept behaviorally identical, not just "similar," so the browser
+  canvas's snap-to-grid/alignment guides match the desktop canvas).
+  `Toolbox`/`PropertyInspector` render entirely off the
+  `WidgetTypeSpec`/`PropertySpec` JSON the registry endpoint serves —
+  zero per-widget-type frontend code. `Canvas.tsx` uses `react-rnd` for
+  move/resize (not `@dnd-kit`/`react-dnd`, which are sortable-list
+  abstractions, wrong fit for free-form absolute-position canvas
+  widgets — see docs/PROJECT_CONTEXT.md's Phase 9 entry) and plain
+  HTML5 drag events for toolbox-to-canvas add, with snapping applied at
+  `onDragStop`/`onResizeStop` (commit-time), not live during the drag —
+  a deliberate choice to avoid fighting `react-draggable`'s own
+  internal position tracking. `npm test` (Vitest) covers the pure
+  `alignment.ts` port and every click-based component interaction;
+  actual drag/resize gestures need a real browser to verify, the same
+  "can't fully verify a Qt-layer interaction headlessly" caveat this
+  project already has for the desktop canvas.
 
 ## Conventions
 
@@ -394,8 +427,283 @@ That same round also completed Units 4-6 — multi-page support:
 All six units are now built — Phase 8 is complete as scoped, modulo
 any further direct feedback.
 
+Phase 9 (Browser-Based React Design Canvas — a second, **additive**
+drag-and-drop editing surface running in a browser, alongside the
+PySide6 desktop app, not replacing it) is underway: Units 1-3 of the
+plan (`docs/PROJECT_CONTEXT.md`'s Phase 9 entry) are done — a FastAPI
+backend (`pybeans/server/`) exposing the same framework-agnostic
+`pybeans/design`/`pybeans/core`/etc. modules the desktop app already
+uses, and a React+TypeScript frontend (`frontend/`, sibling to
+`pybeans/`) with a real drag-and-drop toolbox, a free-form move/resize
+canvas (`react-rnd`), a generic property inspector, and an object
+hierarchy — all driven by the same `WidgetNode`/`WidgetTypeSpec` JSON
+shapes, zero per-widget-type frontend code. `python -m pybeans.server`
+runs it; `npm run dev` in `frontend/` for live frontend development
+(proxied to the backend), or `npm run build` once for the single-command
+shipped path (FastAPI serves the built static bundle, no Node.js needed
+at runtime). 414 Python tests + 22 frontend (Vitest) tests passing,
+confirmed the existing desktop suite needed zero changes.
+
+This is a checkpoint, per the plan: undo/redo wiring, code generation/
+Run/Export in the browser, AI Assistant in the browser, and multi-page/
+database panels are real follow-on units, not yet built — see
+docs/PROJECT_CONTEXT.md's Phase 9 entry for the roadmap and the exact
+architecture decisions (why stateful not stateless, why `react-rnd`
+over `@dnd-kit`/`react-dnd`, why snapping is commit-time not
+live-during-drag). Actual drag/resize *feel* (not just that it renders
+and typechecks) needs a real browser to verify — same "structurally
+verified, not visually verified" caveat this project has flagged for
+every prior Qt-layer change with no display available.
+
+The user then confirmed the checkpoint went well ("so much more
+smoother") and asked to scale toward professional-grade tooling, plus
+a dark mode toggle for the browser canvas itself. The toggle is done:
+`frontend/src/state/useTheme.ts` (persists to `localStorage`, defaults
+to the OS `prefers-color-scheme`) + `components/ThemeToggle.tsx`,
+toggling a `data-theme` attribute on `<html>` that every color in
+`index.css` now goes through as a CSS custom property (`--bg-panel`,
+`--text-primary`, etc. — no component hardcodes a color) — a
+completely separate implementation from the desktop app's own
+`ide_theme.py`/`canvas_theme.py` light/dark system, same token-based
+approach in spirit. Verified: typecheck, build, and a dedicated
+`useTheme.test.ts` (3 tests) confirming the attribute/localStorage
+logic; the visual result itself needs the user's own look, same
+real-browser caveat as Phase 9's drag/resize.
+
+The professional-tooling scale-up is tracked as a full phased roadmap
+(Phase 10 onward) in **`docs/ROADMAP.md`**, seeded from a feature
+wishlist the user pasted (preserved verbatim there for reference) and
+organized around the ~12-system MVP priority order the user's own
+pasted text suggested. Read that file before starting any Phase 10+
+work — each phase still gets its own real design pass (`EnterPlanMode`,
+same as Phase 9) when work on it actually begins; the roadmap entries
+are intentionally one-paragraph scope sketches, not implementation
+plans.
+
+**Phase 10 ("Canvas Power Tools") Round 1 is done**: multi-select
+(shift-click, `SelectionContext`'s new `Set<string>`-based API),
+marquee/lasso select (`lib/geometry.ts`'s `rectsIntersect`, top-level
+widgets only for now), and keyboard arrow-key nudge, batched
+server-side into one undo entry per key event via a new
+`POST /api/widgets/nudge` (`ProjectSession.nudge_widgets()`) —
+mirroring the desktop `design_canvas.py::nudge_selected()`'s own
+already-shipped batching, confirmed by reading it, not assumed. Two
+real bugs were found by an actual failing test, not by inspection: (1)
+`react-draggable` fires `onDragStart` unconditionally on every
+mousedown with no `stopPropagation()`, *before* `onClick` ever runs —
+selection-on-click has to happen in `onDragStart`, not `onClick`, or a
+shift-click gets silently pre-empted; (2) a "harmless redundant"
+second `select()` call in the hit-area's `onClick` turned out to
+un-toggle what `onDragStart` had just toggled on, breaking shift-click
+— see `docs/PROJECT_CONTEXT.md`'s Phase 10 entry for the full story,
+worth reading before touching `Canvas.tsx`'s selection wiring again.
+Round 2 (copy/paste/duplicate, lock/hide, z-order, group/ungroup),
+Round 3a (infinite canvas + zoom/pan), and Round 3b (rulers,
+measurement overlays, Alt fine-movement, marquee-in-the-void) are all
+done too, see below — Phase 10 is complete as scoped.
+
+**Interstitial round done (2026-09-04), ahead of Round 2/Phase 11 at
+the user's own request**: Recent Projects + a remembered default
+location (`ProjectSession` now shares the desktop app's own
+`AppDatabase`/`pybeans.db` — same file, so recents are shared across
+both apps), a server-backed directory picker (`GET
+/api/filesystem/browse`, since the browser can't get a real OS path
+from a native picker) replacing hand-typed paths in a new `LandingGate`
+(Recent Projects / New Project / Open Project, `App.tsx`), a working
+"Close Project" button, and a real (browser-only) fix for the
+`QLabel_Image` widget — upload via a new `POST /api/projects/assets`
+and render via a real `<img>` in `Canvas.tsx`. 11 new Python tests (428
+total), 18 new frontend tests (68 total), plus real end-to-end `curl`
+verification against a live `uvicorn` process on an isolated
+`AppDatabase` (never the real per-user one — see
+`docs/PROJECT_CONTEXT.md`'s 10a entry for a near-miss on that point
+caught before it happened). Full details in `docs/PROJECT_CONTEXT.md`'s
+"10a" entry and `docs/ROADMAP.md`.
+
+**Phase 10 Round 2 done (2026-09-04)**: copy/cut/paste/duplicate,
+delete (added on top of the original list -- the browser had no way to
+delete a widget at all before this), lock/hide, and z-order/group/
+ungroup. All keyboard-shortcut driven (Ctrl/Cmd+C/X/V/D/G/Shift+G/]/[)
+except lock/hide, which are icon toggles on each `ObjectHierarchy` row
+instead. Z-order needed zero new backend endpoints -- it's pure
+client-side sibling-index math feeding the existing `reparent_widget`,
+and (unlike desktop's own session-only z-order) persists through
+save/reload. **Three real, pre-existing bugs found, not by inspection
+alone** -- `DesignDocument._remove_subtree` double-deleted every
+child, `_instantiate_clone` embedded `WidgetNode` objects where
+`from_dict()` expected dicts, and a batch containing both a container
+and its own nested child crashed mid-loop after partially mutating the
+document -- all three were latent bugs that predate this round, never
+caught because every existing test/UI action only ever
+removed/cloned/batched *leaf* widgets. A fourth bug (`group_widgets`
+naively inverting z-order against an untouched sibling) was caught by
+hand-tracing before it ever shipped. Full story, including the exact
+fix for each, in `docs/PROJECT_CONTEXT.md`'s "10b" entry -- read it
+before touching `_remove_subtree`/`_instantiate_clone`/`group_widgets`/
+`ungroup_widget` again. 17 new Python tests (445 total), 25 new
+frontend tests (99 total), plus the same real-`uvicorn`-process +
+isolated-`AppDatabase` end-to-end verification convention as every
+prior round.
+
+**Phase 10 Round 3a done (2026-09-17)**: infinite canvas + zoom/pan,
+the viewport foundation for Round 3b's rulers/measurement overlays.
+New `frontend/src/lib/viewport.ts` (pure zoom/pan math, incl. the
+manual equivalent of Qt's cursor-anchored-zoom transform, since CSS
+has no built-in for it) + `frontend/src/state/useCanvasViewport.ts` (a
+standalone hook, not a Context — only `Canvas.tsx` needs this state).
+`.canvas-surface` now sits inside a `.canvas-viewport` wrapper
+carrying `transform: translate(pan) scale(zoom)`, with a new
+`.canvas-grid-layer` behind it finally making the (already-snapped-to
+since Round 1) grid visible. Zoom: a `ZoomControls` toolbar,
+Ctrl/Cmd+`=`/`-`/`0`, and cursor-anchored Ctrl/Cmd+wheel, bounded
+10%–400% with one unified step constant — deliberately improving on
+desktop, which has no bounds and two inconsistent step constants.
+Pan: Space+drag (mirroring desktop's Space → `ScrollHandDrag`,
+reimplemented by hand since CSS has no equivalent mode) and plain
+wheel/trackpad scroll. Confirmed by reading `react-draggable`/
+`re-resizable` source directly that both already divide delta math by
+a `scale` prop, so `<Rnd scale={zoom}>` was the only change needed —
+`onDrag`/`onDragStop`/`onResizeStop` and `lib/alignment.ts` are
+untouched. Marquee-select deliberately still only starts within
+`.canvas-surface`'s own bounds, not the surrounding void — a
+documented scope limit, not an oversight, deferred to Round 3b. 22 new
+frontend tests (130 total) — see `docs/PROJECT_CONTEXT.md`'s "10c"
+entry for the full story, including a real userEvent keymap gotcha
+(`=`/`-` aren't in its default keyboard map at all) worth knowing
+before writing another keyboard-shortcut test.
+
+**Phase 10 Round 3b done (2026-09-17), closing out Phase 10**: rulers
+(`frontend/src/lib/ruler.ts` — pure "nice number" tick-interval math,
+plain DOM `<div>`s for rendering rather than Canvas2D/SVG, deliberately
+avoiding a native-binding dependency this project has already been
+burned by once), a live drag/resize measurement overlay
+(`frontend/src/lib/measurement.ts` + a new `onResize` react-rnd
+callback, confirmed to exist by reading `node_modules/react-rnd`'s own
+types — counter-scales by `1/zoom` so its text doesn't grow/shrink with
+zoom), an Alt-drag-bypasses-snap fine-movement modifier (the
+Figma/Sketch/Illustrator convention — no desktop precedent exists;
+deliberately no Alt+Arrow keyboard binding, since plain arrow is
+already the finest unit this pixel-integer geometry model has), and
+the marquee-in-the-void fix — `handleMouseDown` is gone, merged into
+`handleViewportMouseDown` via a new `surfaceRef` that lets one check
+distinguish a void click, a form-background click, and a widget click.
+24 new frontend tests (149 total) — see `docs/PROJECT_CONTEXT.md`'s
+"10d" entry for the full story, including two claims spot-verified
+directly against `node_modules` source before being trusted.
+
+**Phase 11 — Component Tree Polish done (2026-09-17)**: breadcrumb
+navigation, drag-to-reparent, and collapse/expand state for
+`frontend/src/components/ObjectHierarchy.tsx`. Zero backend changes —
+reuses the existing `reparentWidget` API end to end (already wired to
+`App.tsx`'s `handleReparentWidget` since Phase 10's z-order feature;
+`pybeans/design/model.py`'s `reparent_widget()` already
+validates/rejects self- and descendant-cycle reparenting and already
+recomputes x/y on a container change). Drag-to-reparent is hand-rolled
+plain HTML5 native drag events (matching `Toolbox.tsx`'s own
+convention, not a DnD library) — desktop's own hierarchy panel uses
+Qt's built-in `QTreeWidget` `InternalMove` instead, no browser
+equivalent exists. Collapse/expand state is local to
+`ObjectHierarchy.tsx` (no Context — nothing else needs it); clicking a
+breadcrumb segment selects it and un-collapses its own ancestors so
+the row is guaranteed visible. **Deliberate v1 scope limit**: dropping
+onto a row reparents as that row's last child, not a precise sibling
+position (sibling order is already covered by Phase 10's Ctrl+]/[
+shortcuts) — a new "Page Root" pseudo-row is the only way to drag a
+widget back out to the top level. 15 new frontend tests (164 total) —
+see `docs/PROJECT_CONTEXT.md`'s Phase 11 entry for the full story,
+including two real test-authoring mistakes caught by actually running
+the tests (both involving the breadcrumb and the tree independently
+showing/hiding the same node name for different reasons).
+
+**Phase 12 — Property Inspector Overhaul done (2026-09-17)**: a
+sectioned panel (Layout/Appearance/Typography/Behavior/Responsive)
+replaces `PropertyInspector.tsx`'s old flat per-`PropertySpec` list.
+No backend schema change — a new `frontend/src/lib/propertySections.ts`
+(pure) maps every property name currently in `widget_registry.py`
+(individually classified by hand, not a heuristic) to a section, with
+a `'behavior'` fallback. **Layout also gained real x/y/width/height
+fields** — a genuine gap found by reading the desktop equivalent (only
+canvas drag/resize could edit geometry before this phase); disabled
+while locked, matching locked's documented "prevents drag/resize"
+meaning (every other section stays editable regardless of lock state).
+Sections are collapsible, reusing Phase 11's exact local-collapse
+pattern from `ObjectHierarchy.tsx` — collapse state lives in a new
+`key`-remounted `PropertyForm` subcomponent specifically because a
+`key` on JSX a component *returns* doesn't reset that component's own
+`useState` hooks, only the state of whatever's actually keyed.
+**Responsive is a static, honest, disabled placeholder** ("Per-
+breakpoint property overrides arrive with Phase 15") — no breakpoint
+data model exists yet, mirroring desktop's own Signals-group treatment
+of a named-but-unbuilt feature. 12 new frontend tests (176 total) —
+see `docs/PROJECT_CONTEXT.md`'s Phase 12 entry for the full story.
+
+**Phase 13 Unit 1 — Auto-Layout Engine, in progress (2026-09-17)**:
+wires the already-built (desktop-only until now) `layout_mode`/
+`apply_layout()` engine (`pybeans/design/layout_engine.py`, FR-010)
+into the browser for the first time — confirmed by grepping
+`frontend/src` that it had zero wiring at all (no route, no session
+method, no UI), despite the engine and real codegen'd `QVBoxLayout`/
+etc. output already existing. This unit only closes that gap: zero new
+Python data-model fields, zero `layout_engine.py`/codegen changes.
+New `ProjectSession.set_layout_mode()` + `PATCH /widgets/{id}/
+layout-mode` mirror `set_locked`'s shape exactly, gated to container
+widget types (mirrors desktop's own `apply_layout_to()` gate). One-shot
+apply, not live reflow, matching the already-documented "editor-time,
+not live" decision — the frontend just re-fetches the document
+afterward, no new `Canvas.tsx` rendering logic needed. New "Layout
+Mode" `<select>` in `PropertyInspector.tsx`'s Layout section (Phase 12),
+shown only for containers. 4 new Python tests (450 total) + 5 new
+frontend tests (181 total), plus a real end-to-end check against a live
+`uvicorn` process confirming `layout_mode` and the rearranged children's
+geometry survive save/close/reopen. Alignment/justification, min/max
+width-height, aspect-ratio locking, and any live/continuous canvas
+reflow are still deferred to a later unit.
+
+**Phase 13 Unit 2 — per-container spacing/margin, same day**: closes
+the literal novel part of the roadmap's Phase 13 line ("padding/
+margin/gap... as a real editable container property") — confirmed at
+the start of Unit 1 that nothing customized these anywhere, not even
+on desktop. New shared `layout_engine.py::resolve_spacing()`/
+`resolve_margin()` (fall back to the module defaults when a
+container's own `layout_spacing`/`layout_margin` is `None`), used by
+both `apply_layout()` (whose `spacing`/`margin` params became `int |
+None`) and codegen — which meant desktop's `apply_layout_to()` and the
+browser's own `set_layout_mode()` both started respecting
+per-container overrides with **zero call-site changes** at either
+location. `python_generator.py`'s two independent hardcoded-constant
+call sites (`_emit_layout_setup`'s margin/spacing emission, and the
+grid column-count math) both now resolve per-node, verified consistent
+by a pre-existing `GridColumnFormulaParity` test passing unchanged.
+Two new single-field endpoints (`layout-spacing`/`layout-margin`,
+matching this codebase's one-field-per-setter convention), new
+"Spacing"/"Margin" fields in `PropertyInspector.tsx` shown once a
+layout mode is active, with placeholder text showing the live default.
+UI stays browser-only, matching Unit 1's own scope boundary. Found and
+filled a real, pre-existing gap along the way: `apply_layout()` itself
+had zero dedicated pure-Python tests before this unit (confirmed by
+grepping `tests/`) — new `tests/test_layout_engine.py` covers it for
+the first time. 18 new Python tests (468 total) + 5 new frontend tests
+(186 total), plus a real Qt-instantiation spot-check (reading a live
+`QVBoxLayout.spacing()`/`.contentsMargins()` back from actually-executed
+generated code) and the usual live-`uvicorn` end-to-end check. See
+`docs/PROJECT_CONTEXT.md`'s Phase 13 entry for the full story.
+
 ## Known gaps / likely bug locations
 
+- **FIXED (Phase 10 Round 3b, 2026-09-17)**: Browser canvas
+  marquee-select previously only started within `.canvas-surface`'s
+  own bounds (the form), not the surrounding pannable void introduced
+  by Phase 10 Round 3a's infinite canvas — see `docs/PROJECT_CONTEXT.md`'s
+  "10d" entry for the fix.
+- The browser canvas's measurement overlay (Phase 10 Round 3b) shares
+  the same nested-widget coordinate-frame limitation the alignment
+  guides below already have — both compute in parent-relative space,
+  so both are only correctly anchored for top-level widgets today.
+- Browser canvas resize handles (`react-rnd`/`re-resizable`) keep a
+  fixed CSS px size regardless of zoom — `re-resizable`'s `scale` prop
+  corrects the resize *delta* math but not the handles' own rendered
+  size, so they'll look oversized at low zoom / undersized at high
+  zoom. Flagged, not fixed, in Round 3a — a polish item.
 - Alignment guides only work between top-level widgets, not ones
   nested inside a container (documented limitation, not a bug).
 - The Qt layer (canvas_items.py, all of ui/panels/, main_window.py
@@ -404,7 +712,35 @@ any further direct feedback.
   here as expected, not surprising. Most likely spots: resize-handle
   hit-testing, which container a dropped widget lands in when nested.
   (`QT_QPA_PLATFORM=offscreen` now works for headless verification of
-  this layer too, if you don't have a real display available.)
+  this layer too, if you don't have a real display available. **But**:
+  confirmed by direct check (`QFontDatabase.families()`) that the
+  `offscreen` platform in this sandbox has **zero fonts registered at
+  all** — any screenshot taken under `offscreen` renders all text as
+  tofu boxes regardless of whether real text rendering is actually
+  broken, so it's useless for verifying anything text/font-related
+  (geometry/layout checks are still fine, since those aren't
+  font-dependent). Drop `QT_QPA_PLATFORM=offscreen` entirely (plain
+  `python script.py`) to get the real native `windows` platform with
+  real fonts — confirmed working, 286 real families available — for
+  any screenshot that needs to prove text is actually visible.)
+- **FIXED (2026-09-04)**: `theme.py`'s `_field_qss()` (shared by
+  `QLineEdit`/`QTextEdit`/`QComboBox`/every spin+date+time-edit type),
+  plus `QListWidget`/`QTableWidget`/`QProgressBar`/`QTabBar::tab`'s
+  QSS, set an explicit `background-color` without ever setting
+  `color` — invisible light-on-white text on any dark-mode OS (the
+  ambient app palette's text color leaks through since the stylesheet
+  never overrides it). This was a real, product-wide bug reaching
+  every generated app *and* the live Design Canvas (same `theme.py` is
+  the single source for both) — found by actually running a generated
+  calculator app on this dark-mode Windows machine and grabbing a real
+  `QWidget.grab()` screenshot, not by reading the QSS. Fixed by adding
+  a `FIELD_TEXT = "#1a1a1a"` constant to every affected rule; new
+  regression test in `tests/test_theme.py`. Full story in
+  `docs/PROJECT_CONTEXT.md`'s "Bug fix — dark-mode invisible text"
+  entry — if a user reports "text isn't visible" again, check whether
+  they're on a project generated *before* this fix (its `ui/ui_*.py`
+  just needs regenerating; `logic/*.py` is untouched by this) rather
+  than assuming a new bug.
 - `widget_factory.apply_properties` silently no-ops for `QGroupBox`'s
   "text" property (`hasattr(widget, "setText")` is False — QGroupBox's
   real setter is `setTitle()`); the title only actually gets set via
@@ -413,10 +749,14 @@ any further direct feedback.
   hasn't been fixed (codegen works around it) — worth fixing there too
   since the live canvas preview likely has the same effective behavior
   (it happens to work only because the constructor sets it once).
-- `QLabel_Image`'s `image_path`/`scaled` properties are declared but
-  dead in `widget_factory.apply_properties` (never read) — the canvas
-  preview always shows a static "[Image]" placeholder. Codegen mirrors
-  this rather than fixing it (see docs/PROJECT_CONTEXT.md).
+- `QLabel_Image`'s `image_path`/`scaled` properties are still declared
+  but dead in **desktop's** `widget_factory.apply_properties` (never
+  read) — the desktop canvas preview and codegen both still show/emit
+  a static "[Image]" placeholder. Deliberately left as-is (see the
+  10a entry in docs/PROJECT_CONTEXT.md for why) even though the
+  **browser** app's own `image_path` now works for real (upload +
+  render, `pybeans/server/routes/assets.py` + `Canvas.tsx`) as of the
+  2026-09-04 interstitial round.
 - Undo/Redo (FR-026) only covers the `DesignDocument` tree (widget
   add/remove/move/resize/reparent/duplicate/property edits, including
   AI-generated batches) — it does not cover project-level actions like
@@ -636,3 +976,36 @@ any further direct feedback.
   that touches recents/settings) — never let a throwaway script run
   in against the real database just because it's the constructor
   default.
+- **Phase 9's server** (`pybeans/server/`) is tested the same stdlib-
+  `unittest` way as everything else, via `fastapi.testclient.TestClient`
+  (`tests/test_server_api.py`) — no real Uvicorn process needed for
+  tests, `create_app()` builds an isolated app+session per test. For a
+  genuine end-to-end check beyond `TestClient` (real HTTP, real
+  process), run `python -m pybeans.server` and `curl`/`httpx` it
+  directly — this is how the write-to-disk save path and the built
+  `frontend/dist/` static-serving path were actually confirmed working
+  this round, not assumed from the route code alone.
+- **Phase 9's frontend** (`frontend/`) uses Vitest + React Testing
+  Library, run via `npm test` from `frontend/` (a different runner
+  than the rest of this repo, unavoidably — there's no Python
+  equivalent to typecheck/test TypeScript). `npx tsc -b` and
+  `npm run build` are both real, fast checks worth running after any
+  frontend change — the auto-installed "latest" toolchain
+  (`vite@8`/rolldown, `jsdom@30`) failed outright on this machine (a
+  known npm optional-dependency native-binding resolution bug, plus an
+  ESM/CJS interop break in `jsdom`'s own dependency chain against this
+  Node version) — `frontend/package.json` deliberately pins `vite@^5`/
+  `vitest@^2`/`jsdom@^25`/`@vitejs/plugin-react@^4`/`typescript@~5.7`
+  instead. If `npm install` ever needs re-running and hits the same
+  "Cannot find native binding" error again, don't chase newer versions
+  by default — that's what broke it the first time.
+- Real drag/resize *feel* in the browser canvas (Phase 9 Unit 3)
+  cannot be verified in this environment at all — no browser, and
+  jsdom doesn't faithfully simulate `react-draggable`/`re-resizable`'s
+  real mouse-event sequencing (confirmed: `userEvent` drag simulation
+  wasn't even attempted for this reason, unlike click interactions,
+  which test cleanly). Verified as far as automation reasonably can:
+  typecheck, production build, and click-only component behavior via
+  RTL. Actually dragging/resizing a widget needs the user to try it in
+  a real browser — flag this the same way every prior Qt-layer
+  visual-only change in this project has been flagged.

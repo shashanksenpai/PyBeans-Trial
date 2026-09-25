@@ -492,6 +492,21 @@ class ProjectManager:
         logger.info("Added asset '%s' to project '%s'", source_file.name, project.name)
         return dest_path
 
+    def add_asset_bytes(
+        self, project: Project, filename: str, data: bytes, subfolder: str = "",
+    ) -> Path:
+        """Like add_asset, but for bytes already in memory (a browser
+        upload) instead of a file that already exists on disk."""
+        dest_dir = project.root_path / "resources" / subfolder
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / filename
+        if dest_path.exists():
+            raise ProjectError(f"An asset named '{filename}' already exists.")
+
+        dest_path.write_bytes(data)
+        logger.info("Added asset '%s' to project '%s'", filename, project.name)
+        return dest_path
+
     def remove_asset(self, project: Project, asset_relative_path: str | Path) -> None:
         asset_path = project.root_path / "resources" / asset_relative_path
         if not asset_path.is_file():

@@ -22,13 +22,36 @@ DEFAULT_SPACING = 8
 DEFAULT_MARGIN = 12
 
 
-def apply_layout(container: WidgetNode, spacing: int = DEFAULT_SPACING, margin: int = DEFAULT_MARGIN) -> None:
-    """Mutates `container`'s direct children's x/y (and, for grid, width) in place."""
+def resolve_spacing(container: WidgetNode) -> int:
+    """Phase 13 Unit 2: a container's own layout_spacing if set, else
+    DEFAULT_SPACING -- shared by apply_layout() and codegen
+    (python_generator.py) so the live canvas rearrange and generated
+    QVBoxLayout/etc. code can never disagree about what "the spacing"
+    for a given container actually is."""
+    return container.layout_spacing if container.layout_spacing is not None else DEFAULT_SPACING
+
+
+def resolve_margin(container: WidgetNode) -> int:
+    """Same as resolve_spacing() but for layout_margin/DEFAULT_MARGIN."""
+    return container.layout_margin if container.layout_margin is not None else DEFAULT_MARGIN
+
+
+def apply_layout(container: WidgetNode, spacing: int | None = None, margin: int | None = None) -> None:
+    """Mutates `container`'s direct children's x/y (and, for grid, width) in place.
+
+    `spacing`/`margin` default to None, meaning "resolve from the
+    container's own layout_spacing/layout_margin fields" (Phase 13
+    Unit 2) -- passing an explicit int still overrides that, which is
+    what stack_below_existing's internal shim node relies on below."""
     mode = container.layout_mode
     if mode is None:
         return
     if mode not in SUPPORTED_MODES:
         raise ValueError(f"Unsupported layout_mode '{mode}'. Expected one of {SUPPORTED_MODES}.")
+    if spacing is None:
+        spacing = resolve_spacing(container)
+    if margin is None:
+        margin = resolve_margin(container)
 
     children = [c for c in container.children if c.visible]
     if not children:

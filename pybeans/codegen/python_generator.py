@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 
 from ..design import theme
 from ..design.color_utils import readable_text_color
-from ..design.layout_engine import DEFAULT_MARGIN, DEFAULT_SPACING
+from ..design.layout_engine import resolve_margin, resolve_spacing
 from ..design.model import DesignDocument, WidgetNode
 from ..design.widget_registry import get_spec
 
@@ -384,15 +384,20 @@ def _property_statements(node: WidgetNode, ident: str, ctx: _GenContext) -> list
 # Widget tree walk
 # --------------------------------------------------------------------
 
-def _emit_layout_setup(base_name: str, mode: str, ref: str, ctx: _GenContext) -> tuple[str, list[str]]:
+def _emit_layout_setup(base_name: str, node: WidgetNode, ref: str, ctx: _GenContext) -> tuple[str, list[str]]:
+    """`node` is the container itself -- Phase 13 Unit 2: emits its own
+    resolved layout_spacing/layout_margin (falling back to the module
+    defaults via the same resolve_spacing()/resolve_margin() helpers
+    apply_layout() uses), not the bare defaults unconditionally."""
     layout_var = _safe_identifier(f"{base_name}_layout", ctx.used_idents)
-    qt_class = _LAYOUT_CLASS[mode]
+    qt_class = _LAYOUT_CLASS[node.layout_mode]
     ctx.qt_widgets.add(qt_class)
+    margin = resolve_margin(node)
+    spacing = resolve_spacing(node)
     lines = [
         f"self.{layout_var} = {qt_class}({ref})",
-        f"self.{layout_var}.setContentsMargins("
-        f"{DEFAULT_MARGIN}, {DEFAULT_MARGIN}, {DEFAULT_MARGIN}, {DEFAULT_MARGIN})",
-        f"self.{layout_var}.setSpacing({DEFAULT_SPACING})",
+        f"self.{layout_var}.setContentsMargins({margin}, {margin}, {margin}, {margin})",
+        f"self.{layout_var}.setSpacing({spacing})",
     ]
     return layout_var, lines
 
@@ -415,7 +420,7 @@ def _emit_subtree(node: WidgetNode, parent_ref: str, ctx: _GenContext) -> list[s
 
     self_ref = f"self.{ident}"
     if node.layout_mode is not None:
-        layout_var, layout_lines = _emit_layout_setup(ident, node.layout_mode, self_ref, ctx)
+        layout_var, layout_lines = _emit_layout_setup(ident, node, self_ref, ctx)
         lines.extend(layout_lines)
         lines.append("")
         lines.extend(_emit_children(node, self_ref, layout_var, ctx))
@@ -450,10 +455,12 @@ def _emit_children(container: WidgetNode, container_ref: str, layout_var: str | 
             lines.append(f"self.{layout_var}.addWidget(self.{ctx.idents[child.node_id]})")
     elif mode == "grid":
         if visible_children:
+            margin = resolve_margin(container)
+            spacing = resolve_spacing(container)
             cell_width = max((c.width for c in visible_children), default=80)
             cell_height = max((c.height for c in visible_children), default=24)
-            available_width = max(container.width - 2 * DEFAULT_MARGIN, cell_width)
-            columns = max(1, int((available_width + DEFAULT_SPACING) // (cell_width + DEFAULT_SPACING)))
+            available_width = max(container.width - 2 * margin, cell_width)
+            columns = max(1, int((available_width + spacing) // (cell_width + spacing)))
             for i, child in enumerate(visible_children):
                 row, col = divmod(i, columns)
                 lines.append(f"self.{layout_var}.addWidget(self.{ctx.idents[child.node_id]}, {row}, {col})")
@@ -622,7 +629,7 @@ def generate_ui_module(
 
     layout_var = None
     if root.layout_mode is not None:
-        layout_var, layout_lines = _emit_layout_setup("root", root.layout_mode, "form", ctx)
+        layout_var, layout_lines = _emit_layout_setup("root", root, "form", ctx)
         body.extend(layout_lines)
         body.append("")
 

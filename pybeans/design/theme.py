@@ -36,6 +36,16 @@ ACCENT_TEXT = "#ffffff"
 RADIUS = 6
 BORDER = "#c9ced6"
 FIELD_BG = "#ffffff"
+# Explicit dark text for every FIELD_BG-backed widget below. Without
+# this, a widget styled with only `background-color` (no `color`) is
+# considered "styled" by Qt's QSS engine and stops inheriting the
+# application palette's *background* -- but it keeps inheriting the
+# palette's *text* color, which on a dark-mode OS defaults to a light
+# color. The result is invisible light-on-white text: real bug, found
+# by actually running a generated app on a dark-mode Windows machine
+# and grabbing a real screenshot (QWidget.grab()), not by reading the
+# QSS and assuming it was fine -- see docs/PROJECT_CONTEXT.md.
+FIELD_TEXT = "#1a1a1a"
 DISABLED_BG = "#eef0f3"
 DISABLED_TEXT = "#9aa2ad"
 
@@ -69,6 +79,7 @@ def _field_qss(qt_class: str) -> str:
     return f"""
 {qt_class} {{
     background-color: {FIELD_BG};
+    color: {FIELD_TEXT};
     border: 1px solid {BORDER};
     border-radius: {RADIUS}px;
     padding: 4px 8px;
@@ -155,6 +166,7 @@ QTabWidget::pane {{
 }}
 QTabBar::tab {{
     background-color: {DISABLED_BG};
+    color: {FIELD_TEXT};
     border: 1px solid {BORDER};
     border-bottom: none;
     border-top-left-radius: {RADIUS}px;
@@ -175,6 +187,7 @@ QProgressBar {{
     border-radius: {RADIUS}px;
     text-align: center;
     background-color: {DISABLED_BG};
+    color: {FIELD_TEXT};
 }}
 QProgressBar::chunk {{
     background-color: {ACCENT};
@@ -214,6 +227,7 @@ QListWidget {{
     border: 1px solid {BORDER};
     border-radius: {RADIUS}px;
     background-color: {FIELD_BG};
+    color: {FIELD_TEXT};
 }}
 QListWidget::item:selected {{
     background-color: {ACCENT};
@@ -226,6 +240,7 @@ QTableWidget {{
     border: 1px solid {BORDER};
     border-radius: {RADIUS}px;
     background-color: {FIELD_BG};
+    color: {FIELD_TEXT};
     gridline-color: {BORDER};
 }}
 QTableWidget::item:selected {{
@@ -234,6 +249,7 @@ QTableWidget::item:selected {{
 }}
 QHeaderView::section {{
     background-color: {DISABLED_BG};
+    color: {FIELD_TEXT};
     border: none;
     border-bottom: 1px solid {BORDER};
     padding: 4px;

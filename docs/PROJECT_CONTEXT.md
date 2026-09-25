@@ -1039,6 +1039,1601 @@ Every M-001–050 MVP requirement is now built.
        tests alone don't prove a QSS/paint-related change actually
        looks right.
 
+9. 🚧 **Browser-Based React Design Canvas** -- a **second scope
+   extension**, decided directly by the user after an exploratory
+   exchange about "leveling up" PyBeans for professional use. The
+   user first floated dropping to C++ for a more polished visual
+   theme; the pushback given (and accepted) was that PySide6 already
+   *is* the C++ layer, so Unit 3 above was built as a QSS-only pass
+   instead of any native-code work. The user then separately floated
+   extending "design support" to a browser using React, explicitly
+   "overriding" the project's pure-Python stance. Two things were
+   clarified with the user (via `AskUserQuestion`) before any design
+   work started, since the blast radius of guessing wrong here was
+   large: (1) scope is rebuilding the **drag-and-drop design canvas
+   itself** in React/the browser -- not (yet) a new code-generation
+   *output* target, which stays a deliberately separate, later
+   decision; (2) the existing PySide6 desktop builder and its PySide6
+   output must stay **completely unaffected** -- this is additive, a
+   second editing surface for the same project file format, not a
+   replacement.
+
+   This is tractable specifically because `pybeans/design/`,
+   `pybeans/core/`, `pybeans/codegen/`, `pybeans/database/`, and
+   `pybeans/ai/` were already framework-agnostic (zero PySide6
+   imports) -- built that way on purpose across Phases 1-8,
+   anticipating exactly this kind of extension (`design/model.py`'s own
+   docstring cites SRS 2.1's "accommodate additional GUI frameworks").
+   Only `pybeans/ui/*` is PySide6-coupled, and none of it needed to be
+   touched or reused.
+
+   A `Plan` subagent was used to firm up the architecture before
+   writing any code (stateful vs. stateless backend session,
+   `react-rnd` vs. `@dnd-kit`/`react-dnd`, dev-vs-shipped run story,
+   phasing) -- its recommendations were spot-checked against the real
+   source (exact constant values, exact package versions already
+   present) before being trusted, consistent with this project's
+   "verify, don't just accept an agent's summary" discipline.
+
+   - ✅ **Unit 1 -- backend API skeleton** (`pybeans/server/`, new,
+     zero PySide6 imports): `session.py`'s `ProjectSession` is the
+     non-UI counterpart to `MainWindow`'s project/page/undo lifecycle
+     -- a **parallel** implementation, not a shared one, so
+     `main_window.py` itself needed zero changes and the desktop app's
+     own wiring couldn't be destabilized by this work. `ProjectSession`
+     holds `project_manager: ProjectManager`, `documents: dict[page_id,
+     DesignDocument]` (lazy-loaded via `core/pages.py`'s
+     `pages_from_data`), `undo_stacks: dict[page_id, UndoStack]`
+     (per-page, same as desktop), and `current_page_id`.
+     - **Stateful, not stateless** -- the server holds live
+       `DesignDocument` instances across requests, mutated in place,
+       rather than round-tripping the entire tree through
+       `to_dict()`/`from_dict()` on every single click. Reasoning
+       (confirmed by re-reading `design/model.py`): its mutation API
+       (`add_widget`/`move_widget`/etc.) is already imperative/in-place,
+       not a pure reducer over an immutable snapshot, and
+       `UndoStack`'s own docstring already assumes one canonical living
+       document ("callers must not push() after restoring a snapshot").
+       Single local user (no multi-tenancy) means there's no reason to
+       pay statelessness's complexity tax for a benefit (safe
+       concurrent access from multiple clients) nothing here needs.
+     - **Undo commit granularity falls out for free** from this
+       architecture, not from a server-side debounce timer: the
+       desktop app needs `_undo_commit_timer` (500ms) specifically
+       because Qt fires continuous signals during a drag; in the
+       browser, continuous drag feedback (`react-rnd`'s `onDrag`)
+       never touches the network at all -- only the commit
+       (`onDragStop`) does. So most mutation endpoints are naturally
+       "one request = one undo step" by construction. `ProjectSession`'s
+       widget-mutation methods (`add_widget`, `move_widget`, etc.) each
+       call `commit_undo_snapshot()` immediately after mutating,
+       reflecting this. The one place it doesn't fall out for free:
+       text property fields, which must commit on blur/debounce
+       client-side rather than firing a request per keystroke (see
+       Unit 2).
+     - Routes (`routes/{projects,pages,widgets,undo}.py`) are thin
+       wrappers -- responses return the existing `.to_dict()`/
+       `dataclasses.asdict()` shapes directly rather than a parallel
+       Pydantic response schema (no separate schema to keep in sync
+       with `WidgetNode`'s recursive `children` field); small Pydantic
+       `BaseModel`s are used only for request bodies, where validation
+       earns its keep. `GET /api/widgets/registry` is the entire
+       widget catalog as JSON in one call
+       (`[dataclasses.asdict(s) for s in WIDGET_REGISTRY.values()]`) --
+       confirmed `WidgetTypeSpec`/`PropertySpec` are frozen dataclasses
+       with no custom serialization needed, so this is the seam that
+       lets the frontend render a toolbox/property-inspector with zero
+       per-widget-type code (see Unit 2).
+     - `app.py`'s `create_app()` builds a fresh app + fresh
+       `ProjectSession` on every call (not a module-level singleton),
+       so `tests/test_server_api.py` gets full isolation per test via
+       `fastapi.testclient.TestClient` with no shared state to reset
+       between tests -- 17 tests covering project create/open/save/
+       close, page add/switch/rename/delete/set-start (including the
+       "can't delete the last page" and "deleting the current page
+       falls back to the start page" edge cases), the full widget
+       mutation set, undo/redo (including that undo history really is
+       independent per page), and a real on-disk save round trip.
+     - `__main__.py` binds `127.0.0.1` only, not `0.0.0.0` -- no
+       authentication is needed (single local user, same machine as
+       the desktop app), but only if the server is actually
+       unreachable from the rest of the LAN; binding every interface
+       would let any other device on the network read/write the
+       user's project.
+     - `AIManager`/`CredentialStore` are reused completely as-is, no
+       changes -- confirmed by reading `ai/provider.py` that
+       `CredentialStore` is already a thin, Qt-free wrapper around the
+       OS keyring, and since the server runs on the same machine/OS
+       user session as the desktop app, a key saved via one is
+       immediately visible to the other with zero extra plumbing.
+     - Verified beyond `TestClient`: `fastapi`/`uvicorn`/`httpx` were
+       added to `requirements.txt` (all three happened to already be
+       present in the dev environment but weren't declared -- fixed
+       rather than relying on that coincidence), then a real
+       `python -m pybeans.server` process was started and hit directly
+       with `curl` -- create project, add a widget, confirm it's in
+       `GET /widgets/document`, save, and confirm the widget actually
+       landed in `project.pybeans.json` on disk. This caught a real
+       Windows-path gotcha the automated tests didn't exercise
+       (a forward-slash path works fine through `pathlib`; a raw
+       backslash path passed through a shell's JSON string needs care
+       with escaping -- not a PyBeans bug, but worth remembering when
+       hand-testing any Windows-path-accepting endpoint this way again).
+   - ✅ **Unit 2 -- React frontend skeleton** (`frontend/`, new, Vite +
+     React + TypeScript, sibling to `pybeans/` so `node_modules` never
+     touches Python packaging): scaffolded via `npm create vite@latest
+     -- --template react-ts`, then the auto-installed "latest"
+     toolchain (`vite@8` / its new Rust "rolldown" bundler, `jsdom@30`)
+     **failed outright** on this machine -- a real npm optional-
+     dependency native-binding resolution bug (rolldown's platform-
+     specific binary didn't get installed even after the officially
+     suggested clean-reinstall fix; had to be installed by exact
+     package name directly) stacked with an ESM/CJS interop break in
+     `jsdom`'s own dependency chain against the installed Node version
+     (20.16, itself slightly behind what the bleeding-edge packages
+     now expect). Fixed by deliberately pinning back to a well-
+     established, stable combination (`vite@^5`, `vitest@^2`,
+     `jsdom@^25`, `@vitejs/plugin-react@^4`, `typescript@~5.7`) rather
+     than chasing newer versions -- confirmed working with a clean
+     reinstall and a real `npm test` run before writing any real
+     component code, exactly the "verify the environment works before
+     building on top of it" discipline this project already applies
+     to Python dependencies.
+     - `src/api/types.ts` + `src/api/client.ts`: types mirroring the
+       exact JSON shapes `pybeans/server/` returns (which are
+       themselves `design/model.py`'s `to_dict()` output, not a
+       hand-designed API schema of their own), and one typed fetch
+       wrapper function per backend route, so a change on either side
+       is easy to keep in sync by inspection.
+     - `src/lib/alignment.ts`: a **direct** port of
+       `design/alignment.py`'s `snap_to_grid`/`compute_alignment_snap`
+       -- kept behaviorally identical, not just "similar in spirit,"
+       specifically so the browser canvas's snap/guide behavior
+       matches the desktop canvas exactly rather than drifting into a
+       second, subtly-different implementation. Verified with a
+       dedicated Vitest suite (`alignment.test.ts`) -- three of the
+       first-draft test cases were themselves wrong (hand-computed
+       expected values that didn't account for an unintended second
+       edge/center landing within threshold in the chosen fixture
+       rects), caught by actually running the tests rather than
+       trusting the hand math, then fixed by recomputing by hand and
+       redesigning the fixtures to isolate exactly one candidate match
+       per assertion.
+     - `Toolbox`/`PropertyInspector` render entirely off the
+       `WidgetTypeSpec`/`PropertySpec` JSON the registry endpoint
+       serves -- `PropertySpec.kind` (7 values) maps to 7 generic HTML
+       controls in `PropertyInspector.tsx`, zero per-widget-type
+       frontend code, mirroring how the desktop
+       `PropertyInspectorPanel` already works off the same registry.
+       Text-like fields commit `onBlur`, not per-keystroke -- the
+       browser-side reason the desktop's undo-commit debounce timer
+       exists, applied client-side here instead of via a server timer
+       (see Unit 1's undo-granularity note).
+     - `Canvas.tsx` renders a `DesignDocument` tree as absolutely-
+       positioned boxes. `WidgetNode.x/y` are **parent-relative, not
+       document-absolute** (confirmed reading
+       `DesignDocument.absolute_position()`'s own docstring: "geometry
+       is parent-relative... containers can nest arbitrarily deep") --
+       which maps directly onto CSS `position: absolute` nested inside
+       `position: relative` containers with **zero coordinate
+       conversion code needed**, since that's exactly how CSS absolute
+       positioning already resolves relative to the nearest positioned
+       ancestor. A genuinely lucky/clean alignment between the existing
+       data model and the new rendering target, not something that had
+       to be engineered.
+     - Selection (`state/SelectionContext.tsx`) is client-only, never
+       sent to the backend -- confirmed `WidgetNode` has no "selected"
+       field on the Python side either; on desktop it's pure UI state
+       converging on `MainWindow` from three panels. One React context
+       holding `selectedNodeId`, read by Canvas/ObjectHierarchy/
+       PropertyInspector alike, single-selection only for now
+       (mirroring `PropertyInspectorPanel`'s own documented v1 scope).
+   - ✅ **Unit 3 -- real drag/resize interactions**:
+     - **Toolbox -> canvas "add"**: plain HTML5
+       `draggable`/`dragstart`/`dragover`/`drop` (a shared
+       `WIDGET_DRAG_MIME_TYPE` constant between `Toolbox.tsx` and
+       `Canvas.tsx`, to avoid the two ends of the gesture drifting out
+       of sync) -- confirmed this really is classic drag-and-drop, no
+       library needed.
+     - **Move/resize an existing widget**: confirmed (by reading
+       `ui/canvas_items.py`'s `DesignWidgetItem`) this is genuinely
+       **not** a list-reorder interaction -- `@dnd-kit/core`/
+       `react-dnd` were rejected for this half specifically because
+       both are built around sortable-list abstractions (drag overlays,
+       slot collision detection) that would fight a free-form absolute
+       x/y/width/height canvas rather than fit it naturally.
+       `react-rnd` (Resizable + Draggable) was used instead --
+       purpose-built for exactly this "controlled box with 8 resize
+       handles" case. `minWidth`/`minHeight` set to **16** to match
+       `canvas_items.py`'s `MIN_WIDGET_SIZE` (the live-drag UX floor --
+       confirmed distinct from `design/model.py::resize_widget`'s
+       looser 8.0 server-side backstop, which should never actually
+       bind if the client-side floor is doing its job).
+     - **Snapping is commit-time, not live-during-drag** -- a
+       deliberate, conservative scope decision made specifically
+       because this environment has no real browser to verify
+       interactive drag *feel* in. Live guide **lines** ARE shown
+       during a drag (`onDrag` computes `computeAlignmentSnap()`
+       against sibling rects on every tick and renders the resulting
+       guide lines as an overlay), but the actively-dragged element's
+       own rendered position is deliberately **not** overridden
+       mid-gesture. Reasoning: `react-rnd`/`react-draggable` track
+       their own internal delta/lastX/lastY state, and forcing a
+       controlled-position jump away from the literal cursor position
+       mid-drag is a well-documented source of jittery/fighting drag
+       behavior in libraries built this way -- a risk that's
+       especially unwise to take on blind, without a real browser
+       available to feel out whether it's actually janky. The real
+       snap (alignment-guide match if one fired within threshold, else
+       plain grid-snap) is computed once, at `onDragStop`/
+       `onResizeStop`, and committed to the server from there. The
+       (minor, and reasonable) tradeoff versus a more polished editor
+       is: the widget snaps into place on release rather than visibly
+       sliding under the cursor during the drag itself.
+     - Component tests (`Toolbox.test.tsx`, `Canvas.test.tsx`,
+       `ObjectHierarchy.test.tsx`, `PropertyInspector.test.tsx`, 18
+       tests) cover every **click-based** interaction (add-by-click,
+       select/deselect, rename-on-blur, bool-property-on-change,
+       text-property-on-blur-not-per-keystroke) via React Testing
+       Library -- deliberately **not** attempting to simulate real
+       drag gestures through `userEvent`, since jsdom doesn't
+       faithfully reproduce the real mouse-event sequencing
+       `react-draggable`/`re-resizable` depend on; a test that "passed"
+       there would be false confidence, not real coverage. One real
+       setup bug was caught and fixed while writing these: RTL's
+       automatic cross-test DOM cleanup depends on detecting a global
+       `afterEach`, which this project's Vitest config doesn't provide
+       (`test.globals` isn't set) -- without it, a widget rendered by
+       one test was still present in the DOM for the next test in the
+       same file, causing spurious "multiple elements found" failures
+       that looked at first like real component bugs. Fixed with an
+       explicit `afterEach(() => cleanup())` in `test-setup.ts` rather
+       than flipping on global test globals project-wide.
+     - Full-stack verification beyond `TestClient`/Vitest: `npx tsc -b`
+       (typecheck) and `npm run build` (production bundle) both run
+       clean; the real `python -m pybeans.server` process was started
+       with the built `frontend/dist/` present and confirmed serving
+       the real `index.html` at `/` (not just the API), and a full
+       `curl` round trip (create project -> add widget -> save ->
+       verify on disk) was re-run against that same real process
+       after Unit 3's changes, alongside the existing 414-test Python
+       suite staying green with zero changes required to any existing
+       file -- the hard constraint proving the "additive, not
+       disruptive" scope was actually held, not just intended.
+
+   **Checkpoint, per the plan**: this is intentionally where Phase 9
+   pauses for a check-in before committing to further scope. Not yet
+   built: undo/redo wiring in the browser UI (the backend already
+   supports it end to end, Unit 1's `/api/undo` routes -- just no
+   Ctrl+Z keyboard handling or enabled/disabled button state wired up
+   yet), code generation + Run/Export/Package from the browser, AI
+   Assistant in the browser, and multi-page (Pages panel equivalent) +
+   Database Integration panel equivalent. Real drag/resize *feel* (not
+   just that it renders, typechecks, and the click-based tests pass)
+   still needs the user to actually try it in a real browser --
+   flagged the same way every prior Qt-layer visual-only change in
+   this project has been flagged, since this sandbox genuinely cannot
+   verify it any other way.
+
+10. ✅ **Phase 10 — Canvas Power Tools** (complete as of Round 3b,
+    2026-09-17 — see the "10d" entry below; `docs/ROADMAP.md`, Round 1 of
+    an open-ended phase): the user tried the Phase 9 checkpoint live
+    ("so much more smoother"), then asked to scale toward "professional
+    designer" tooling and pasted a large feature wishlist (now
+    `docs/ROADMAP.md`, Phase 10-21). Round 1 scoped to the foundational
+    piece only -- multi-select, marquee/lasso select, keyboard nudge --
+    since everything else in Phase 10 (copy/paste, lock/hide, z-order,
+    group/ungroup) needs multi-select as a prerequisite anyway, and this
+    project's own "small units + checkpoint" pattern has proven itself
+    twice already (Phase 8, Phase 9).
+    - **`SelectionContext` -> `Set<string>`-based multi-select**: one
+      `select(nodeId, additive)` function, not two -- every call site
+      already has the modifier flag sitting right there as
+      `event.shiftKey`. Deliberately does NOT match the desktop app's
+      own multi-select behavior in one respect: shift-clicking the
+      sole-selected item toggles it off to empty, whereas
+      `canvas_items.py` (confirmed by reading it) has no way to remove
+      a single item from a multi-selection at all -- a real gap there,
+      not a precedent worth copying into the browser.
+    - **Marquee/lasso select**: `onMouseDown` on `.canvas-surface`,
+      gated on `event.target === event.currentTarget` so a mousedown
+      landing on a widget or resize handle (which bubbles up with no
+      `stopPropagation()` -- see the `react-draggable` finding below)
+      never starts a marquee. `window`-level `mousemove`/`mouseup`
+      listeners (not the surface's own, so a fast drag past the canvas
+      edge still tracks) update/finalize a drag rectangle, intersected
+      against **top-level widgets only** via a new pure
+      `rectsIntersect()` (`frontend/src/lib/geometry.ts`) -- since
+      `WidgetNode.x/y` are parent-relative, top-level x/y already equal
+      canvas-absolute coordinates with zero conversion, while nested
+      children would need a TS port of `absolute_position()`, deferred
+      rather than built speculatively. A `useRef` (not a plain local
+      variable) holds the canvas surface's page-offset captured at
+      mousedown -- a plain `let` would already have been reset to its
+      initial value by the time the `mousemove`/`mouseup` listeners'
+      closures (set up by a `useEffect` that reruns on the *next*
+      render after `setMarqueeStart`) actually read it, since every
+      render creates a fresh one; a real bug caught while writing the
+      code, not by a failing test.
+    - **Keyboard nudge, batched server-side**: confirmed reading
+      `pybeans/server/session.py` that every mutation method commits
+      one undo snapshot inline, with no apply/commit split to reuse
+      client-side for a multi-widget nudge -- and confirmed reading the
+      desktop precedent (`design_canvas.py::nudge_selected()` +
+      `main_window.py`'s `_schedule_undo_commit` docstring +
+      `undo_stack.py`'s `max_depth=100`) that the desktop app already
+      treats "multi-widget nudge flooding the undo stack" as a real bug
+      to engineer around (one `geometry_committed` emit per key event,
+      covering every selected widget, not one per widget). Rather than
+      reproduce that with client-side debouncing, added one small
+      endpoint mirroring the existing shape exactly:
+      `ProjectSession.nudge_widgets()` (loops `move_widget` for every
+      `(node_id, x, y)` in the batch, commits ONE undo snapshot at the
+      end) + `POST /api/widgets/nudge`. Verified precisely: a Python
+      test nudges two widgets in one call, then asserts a *single*
+      `POST /undo/undo` reverts *both*, not just the last one moved --
+      re-confirmed against the real running server with `curl`, not
+      just the `TestClient`. Plain arrow = 1px, Shift+arrow = grid size
+      (10px) -- a **raw**, non-grid-snapped delta, matching the
+      desktop's own `nudge_selected(..., snap=False)` exactly (found by
+      reading it, not assumed).
+    - **Two real bugs found by an actual failing test, not caught in
+      design review or by inspection** -- worth remembering in detail
+      since both are the kind of thing that looks correct reading each
+      piece in isolation:
+      1. `react-draggable`'s `handleDragStart` (confirmed by reading
+         `node_modules/react-draggable/build/cjs/Draggable.js` directly)
+         has **no `stopPropagation()`** and calls `onDragStart`
+         **unconditionally on every mousedown**, strictly *before*
+         `onClick` ever fires (`mousedown -> onDragStart -> mouseup ->
+         click -> onClick`). `Canvas.tsx`'s pre-existing
+         `onDragStart={() => onSelect(node.node_id)}` already relied on
+         this ordering without anyone having spelled it out. Only making
+         the hit-area's `onClick` shift-aware (the "obvious" place to
+         add it) would have shift-click silently collapsing the
+         selection to one widget on mousedown, before the shift-aware
+         logic ever got a chance to run -- fixed by making
+         `onDragStart` itself shift-aware instead
+         (`onDragStart={(e) => select(node.node_id, shiftKeyOf(e))}`).
+      2. Once (1) was fixed, the hit-area's `onClick` still *also*
+         called `select()`, reasoned about at the time as "harmless
+         redundant defense-in-depth" since `select` is idempotent for
+         the replace case. It is **not** idempotent for the additive
+         (shift) case: `select(id, true)` *toggles* membership, so
+         firing it twice for one gesture (once from the now-fixed
+         `onDragStart`, once from `onClick`) added the widget to the
+         selection and then immediately removed it again, silently
+         breaking shift-click entirely -- a genuinely counterintuitive
+         failure mode ("I added a defensive extra call and it broke the
+         feature") that only surfaced because a real `userEvent.click()`
+         test asserted the resulting selection set and got `{n1}`
+         instead of `{n1, n2}`. Fixed by deleting the redundant
+         `select()` call from `onClick`, keeping only the
+         `stopPropagation()` it was also doing (still needed, so a
+         plain click on a widget doesn't bubble to `.canvas-surface`
+         and get read as an empty-canvas click that clears the
+         selection this same gesture just set). General lesson worth
+         carrying forward: "calling the same function twice is
+         harmless" is only true when that function is idempotent for
+         *every* code path it can take, not just the one you're
+         picturing -- verify against a real test for toggle-shaped
+         state specifically, don't reason about it in the abstract.
+    - Testing split, same convention as Phase 9 Unit 3: reliably
+      testable in jsdom (Vitest + RTL + `@testing-library/user-event`)
+      -- `SelectionContext`'s toggle/additive logic as a standalone
+      hook test, `rectsIntersect`/`rectFromPoints` as pure functions
+      (mirroring `alignment.test.ts`'s own style), shift-click
+      multi-select (using `userEvent.keyboard('{Shift>}')` to hold the
+      modifier plus an explicit `keyboardState` threaded into the
+      subsequent `.click()` call -- the *direct* API's separate calls
+      don't share input-device state by default, only a shared
+      `keyboardState`/`pointerState` object does), keyboard nudge
+      calling the handler with the right deltas and respecting the
+      text-input-focus guard. Left to real-browser verification: the
+      actual marquee mousedown-mousemove-mouseup pointer sequence and
+      its visual overlay -- jsdom's synthetic events don't faithfully
+      replicate the real browser event dispatch/bubbling
+      `react-draggable` (and the marquee's own propagation guard)
+      depend on, same reason drag/resize itself was left to manual
+      checking in Phase 9 Unit 3.
+    - Round 2+ (copy/cut/paste/duplicate, lock/hide, z-order,
+      group/ungroup, infinite canvas/zoom/pan/rulers) not yet built --
+      see `docs/ROADMAP.md`'s Phase 10 entry.
+
+### 10a. ✅ Interstitial round — Browser workspace UX (2026-09-04)
+
+Not a Phase 10 canvas feature. After trying Round 1 live, the user hit
+four concrete usability gaps in the browser app and asked for them
+before continuing to Round 2/Phase 11: no way to avoid hand-typing a
+full project path, no UI file/folder picker, no way back to the
+landing page from the workspace, and a broken image widget. Scoped and
+delivered as one checkpoint, explicitly not silently reordering the
+user's "round 2 and the next phase" ask -- those are still next.
+
+- **Recent Projects + remembered default location**: `ProjectSession`
+  (`pybeans/server/session.py`) now owns an `AppDatabase`/`AppSettings`
+  pair, pointed at the exact same `app_data_dir()/pybeans.db` the
+  desktop app already reads and writes -- a deliberate reuse, not a
+  new store: a project created in the desktop app shows up as
+  "recent" in the browser and vice versa. `_activate()` (the single
+  choke point both `create_project`/`open_project` already funnelled
+  through) gained one line, `self.app_db.add_recent_project(...)`,
+  mirroring desktop `main_window.py`'s `_on_project_activated` exactly.
+  New `GET /projects/recent`, `GET`/`PATCH /projects/default-location`.
+  **A real near-miss caught before it happened**: `ProjectSession`'s
+  constructor originally would have called `AppDatabase()` with no
+  path override -- CLAUDE.md already documents this *exact* mistake
+  happening to desktop smoke scripts across three earlier phases
+  (9 stale entries polluting the real Recent Projects list, found and
+  cleaned during the Phase 8 welcome-screen redesign). Fixed by making
+  `ProjectSession.__init__`/`create_app()` both accept an injectable
+  `app_db`, with `tests/test_server_api.py`'s `setUp` passing a
+  tempdir-backed one -- never the real per-user database. The
+  real-process verification for this round (see below) used the same
+  injectable override via a throwaway script, deleted afterward, with
+  the real `pybeans.db` checked before and after to confirm nothing
+  leaked in.
+- **Server-backed directory picker, not a native browser one**: the
+  File System Access API deliberately never exposes a real OS path
+  string to JS -- no way to hand the FastAPI backend (separate process,
+  same machine) something it can open. `GET /api/filesystem/browse`
+  lists a directory's immediate subdirectories instead (falling back to
+  the default location or `Path.home()`, skipping permission-denied
+  entries, flagging `is_project` via a free extra `(entry /
+  PROJECT_FILE_NAME).is_file()` stat per row so "Open Project" browsing
+  can visually mark real PyBeans folders -- a UX hint only, never
+  trusted over the real `ProjectLoadError` -> 400 path). New
+  `frontend/src/components/DirectoryPicker.tsx` re-queries it as the
+  user clicks into folders. `App.tsx`'s create-only `NewProjectForm`
+  became `LandingGate`: Recent Projects (one click, no browsing at
+  all), New Project (directory picker instead of a raw text field),
+  and a first-ever "Open Project" flow for the browser app.
+- **Back to landing page**: `POST /api/projects/close` and
+  `ProjectSession.close_project()` already fully worked -- the gap was
+  purely that no button called them. Wiring only.
+- **Image widget, browser-only this round**: `QLabel_Image`'s
+  `image_path` (`widget_registry.py`) had been dead since it was added
+  -- a plain text field with nothing behind it, since
+  `ProjectManager.add_asset`/`list_assets` (`core/project.py`, FR-006)
+  had zero UI callers anywhere in the app, desktop or browser,
+  confirmed by exhaustive grep before this round started. New
+  `ProjectManager.add_asset_bytes()` (bytes already in memory --
+  `add_asset` requires an on-disk source file, not what an `UploadFile`
+  gives you) backs `POST/GET /api/projects/assets` and
+  `GET /api/projects/assets/{path:path}`. The serving route resolves
+  and checks `Path.is_relative_to()` against `<project>/resources/`
+  *before* constructing a `FileResponse` -- confirmed by reading
+  Starlette's source that an unchecked missing path raises a bare
+  `RuntimeError` at send time (an unhandled 500), not the clean 404 a
+  missing/escaping asset should return; `SessionError` from a failed
+  resolve is caught in the route and re-raised as `HTTPException(404)`
+  specifically so this doesn't fall through to the generic 400
+  `SessionError` otherwise maps to. `Canvas.tsx` renders a real `<img>`
+  for `QLabel_Image` nodes (keyed by `image_path` so a re-upload's new
+  path forces a remount instead of reusing a stale `onError`-tripped
+  `broken` flag), falling back to the same `"[Image]"` placeholder text
+  desktop already shows for consistency. `PropertyInspector.tsx` adds
+  an "Upload Image..." file input next to `image_path`'s existing text
+  field. **Deliberately not touched**: desktop's own
+  `widget_factory.py`/`python_generator.py` still hardcode `"[Image]"`
+  -- fixing those safely needs project-root context threaded into
+  code that has none today, and codegen's emitted path resolution also
+  has to not break Live Preview (which `exec`s generated source under
+  a synthetic `"<preview>"` filename, so a `__file__`-relative path
+  trick in generated code would silently work in a real exported app
+  but silently break in Preview) -- named here as a follow-up, not
+  silently skipped.
+- **Verification**: 11 new Python tests (`tests/test_server_api.py`,
+  428 total) cover recent-projects upsert-not-duplicate, default-
+  location round-trip, `/filesystem/browse`'s subdirectory listing +
+  `is_project` flag + drive-root `parent_path: null` case + fallback
+  on a nonexistent path, and the full asset upload -> list -> serve
+  round trip including a same-name collision rejection and a `../`
+  traversal attempt (confirmed to reach the route and return 404, not
+  silently normalized away by the HTTP client -- checked by actually
+  running the test, not assumed). 18 new frontend tests (`DirectoryPicker.
+  test.tsx`, `App.test.tsx` for `LandingGate`, plus additions to
+  `Canvas.test.tsx`/`PropertyInspector.test.tsx`, 68 total) --
+  `fireEvent.error()` from RTL was needed for the broken-image
+  fallback test since a raw `img.dispatchEvent(new Event('error'))`
+  doesn't flush React's state update before the next synchronous
+  assertion the way `fireEvent` (which wraps in `act()`) does. Real
+  end-to-end verification beyond `TestClient`, per this project's own
+  established convention: a throwaway script ran the actual FastAPI
+  app under real `uvicorn` on an isolated `AppDatabase`, exercised via
+  real `curl` -- create project, recent-projects, default-location,
+  directory browse with `is_project` flagging, asset upload/list/serve
+  with a byte-for-byte match, the traversal 404, and close/reopen --
+  then was torn down and deleted. `npx tsc -b` and `npm run build` both
+  clean. Left for the user's own real-browser check (jsdom can't
+  faithfully exercise actual folder-picker clicking or a real file
+  upload dialog): the picker's visual navigation feel and confirming
+  an uploaded image actually renders on the canvas.
+
+### 10b. ✅ Phase 10 Round 2 — copy/cut/paste/duplicate, delete, lock/hide, z-order, group/ungroup (2026-09-04)
+
+The user asked to proceed with Round 2 (per `docs/ROADMAP.md`'s own
+listing) right after verifying the interstitial round live. Delete was
+added on top of the original list — the browser had no way to delete a
+widget at all before this round, and it shares all the same batching
+machinery as everything else here, so leaving it out would have been a
+gap for no real reason.
+
+**Design choices worth remembering:**
+- **All of copy/cut/paste/duplicate/delete/z-order/group/ungroup are
+  keyboard shortcuts** (Ctrl/Cmd+C/X/V/D/G/Shift+G/]/[), extending
+  Round 1's single keydown `useEffect` in `Canvas.tsx` rather than
+  adding any new toolbar/context-menu UI — matches how Round 1's own
+  arrow-key nudge worked, and the user's own pasted feature-wishlist
+  in `docs/ROADMAP.md` already specifies this exact shortcut set.
+  **Lock/hide are the one exception** — icon toggles on each
+  `ObjectHierarchy` row instead, since they're a *state* you look at
+  and flip, not a fire-and-forget verb, and a row-icon works
+  regardless of how many widgets are selected (unlike
+  `PropertyInspector`, which renders nothing for a multi-select).
+- **Z-order needed zero new backend endpoints.** `children` array
+  order already *is* paint order in the browser (confirmed: no
+  z-index CSS anywhere) — bring-forward/send-backward/front/back are
+  100% client-side sibling-index math (a new `findParent` in
+  `lib/tree.ts`) feeding the *existing*, already-tested
+  `reparent_widget`. This makes browser z-order **persist** (survives
+  save/reload) — a real improvement over desktop, whose own z-order is
+  explicitly documented in `design_canvas.py` as session-only
+  `QGraphicsItem.setZValue()` state, lost on reopen, deliberately not
+  ported here.
+- **Copy/cut/paste is an app-internal clipboard**, not OS clipboard
+  integration — `ProjectSession._clipboard` stores serialized
+  `WidgetNode.to_dict()` snapshots (not live node references) plus
+  each entry's *source parent id*, session-lifetime only. Storing
+  snapshots rather than ids is what lets paste work after the
+  original was cut (deleted), or across a page switch; the stored
+  parent id is looked up fresh at paste time with a fallback to
+  `"root"` if it's gone (e.g. the container that held the copied
+  widget was itself deleted in between).
+- **`group_widgets` tags its container** with `properties["is_group"]
+  = True` specifically so `ungroup` only ever acts on synthetic
+  groups — a hand-nested `QFrame`/`QGroupBox` the user built and put
+  real widgets in on purpose is never silently dissolved by
+  Ctrl+Shift+G just because it happens to share a widget type with an
+  auto-created group.
+
+**Four real bugs found while designing/building this round, three of
+them pre-existing and never caught before** — worth reading in full
+since the *pattern* (every existing test only ever exercised leaf
+widgets) is a real blind spot worth remembering when adding the next
+feature that touches container removal/cloning:
+
+1. **`DesignDocument._remove_subtree` double-deleted every child.**
+   The old body did `self._remove_subtree(child)` immediately followed
+   by `del self._index[child.node_id]` — but that recursive call's own
+   base case (`self._index.pop(node.node_id, None)`) already removes
+   `child`'s own entry before returning, so the explicit `del` right
+   after it always raised `KeyError`. This has been broken since the
+   method was written; it was never hit because every existing test
+   and every existing UI action only ever removed a *leaf* widget (no
+   children → the loop body, and so this bug, never ran). Round 2's
+   own multi-select delete is what first removed a container that
+   still had a child. Fixed by removing the redundant `del`s — each
+   node's own base-case pop is already sufficient.
+2. **`DesignDocument._instantiate_clone` embedded `WidgetNode` objects
+   where `from_dict()` expects dicts.** The recursive call built
+   `payload["children"]` from its own return values (`WidgetNode`
+   instances), but `WidgetNode.from_dict()` — called on the assembled
+   payload at the end — does `cls.from_dict(c)` per child, which
+   subscripts `c` as a dict. `TypeError: 'WidgetNode' object is not
+   subscriptable` on the first attempt to duplicate or paste a
+   container that has children. Same blind spot as bug 1: every
+   existing caller only ever cloned a leaf widget. Fixed by converting
+   each recursive clone back to a dict (`.to_dict()`) before embedding
+   it in the parent payload.
+3. **A batch containing both a container and its own visibly-nested,
+   perfectly-selectable child crashed mid-loop.** Nothing in
+   `SelectionContext` filters ancestor/descendant pairs out of a
+   selection (shift-clicking a `QFrame` then a button nested inside it
+   is a completely ordinary gesture), and a naive
+   `remove_widgets`/`cut_widgets`/`duplicate_widgets`/`copy_widgets`
+   loop over such a batch would either crash outright (the child's
+   `remove_widget` call raising once its ancestor's removal already
+   deleted it) or silently double-clone the child — in the delete
+   case, the crash happens **after** some widgets in the batch were
+   already mutated out of the live document but **before** the batch's
+   one `commit_undo_snapshot()`, leaving the document desynced from
+   the undo stack. Fixed with a new `ProjectSession._prune_descendants()`
+   step (drops any id whose ancestor is also in the same batch) shared
+   by all four operations — direct regression tests cover both the
+   crash-avoidance (delete) and the double-clone-avoidance
+   (duplicate/copy) shapes, not just that pruning happens.
+4. **`group_widgets` naively always appended the new group last,
+   silently inverting z-order.** Caught by hand-tracing before it ever
+   ran, not by a failing test: `add_widget` always appends, and
+   `reparent_widget` only removes the *grouped members* from the old
+   parent's children, never repositions the group itself — so grouping
+   two non-adjacent widgets would always paint the whole group over
+   every sibling, even ones that used to sit above part of the
+   selection. Fixed by computing the group's insertion index from the
+   position the *topmost* selected member originally held among the
+   untouched siblings (and, symmetrically, restoring `ungroup`'s freed
+   children starting at the group's own former slot rather than
+   appending them). `tests/test_server_api.py`'s
+   `test_group_preserves_z_order_relative_to_an_untouched_sibling_between_members`
+   is a direct regression test for exactly this — three widgets, group
+   the two outer ones, assert the untouched middle one stays painted
+   *below* the group, not above it.
+
+**Verification**: 17 new Python tests (`tests/test_server_api.py`, 48
+in that file, 445 total across the whole suite) including direct
+regression tests for all four bugs above
+(not just happy-path coverage), copy/paste surviving a cut original
+and a since-deleted parent, batched-duplicate proving one undo entry
+reverts every clone, and locked/visible round-tripping through
+save/reload. 25 new frontend tests (99 total) covering every keyboard
+shortcut via real `userEvent.keyboard()` sequences (including the
+`{[}`/`{]}` escaping `[`/`]` need in userEvent's DSL, since those
+characters are meta-syntax there), the restored-conditional-`onClick`
+selection fix for locked widgets specifically, and hidden widgets not
+rendering on canvas at all. Real end-to-end verification beyond
+`TestClient`, same convention as every prior round: a throwaway script
+ran the actual server under real `uvicorn` on an isolated
+`AppDatabase`, exercised via real `curl` for copy/paste, batched-
+duplicate-then-undo, lock/hide surviving save/close/reopen, group
+z-order, ungroup restoration, and the ancestor+descendant batch-delete
+fix — then torn down and deleted, with the real per-user `pybeans.db`
+checked before and after to confirm nothing leaked in. `npx tsc -b`
+and `npm run build` both clean. Left for the user's own real-browser
+check (jsdom can't faithfully exercise real keyboard-shortcut feel or
+drag-lock visual behavior): actually using every shortcut and
+confirming locked/hidden widgets behave as expected while dragging.
+
+### 10c. ✅ Phase 10 Round 3a — infinite canvas + zoom/pan (2026-09-17)
+
+Round 3 of the original Phase 10 roadmap entry ("infinite canvas,
+zoom/pan, smart guides + rulers + measurement overlays, keyboard nudge
+with Shift/Alt fine-movement modifiers") was too large for one round —
+split into 3a (the viewport foundation: infinite canvas, zoom, pan)
+and 3b (rulers, measurement overlays, fine-movement modifiers,
+marquee-from-the-void), mirroring how Round 1 was deliberately scoped
+as the foundational round ahead of Round 2. 3b needs 3a's zoom/pan
+state to exist first (rulers read it), so this is dependency order,
+not just a size-based cut.
+
+Researched via two parallel `Explore` passes before any design work —
+the desktop PySide6 canvas's own zoom/pan/grid precedent
+(`pybeans/ui/panels/design_canvas.py`, `canvas_items.py`) and the
+current frontend's utility libraries/CSS — followed by a `Plan` pass,
+then spot-verified directly rather than trusted blind: confirmed by
+grepping `node_modules/react-draggable/build/cjs/Draggable.js` and
+`node_modules/re-resizable/lib/index.js` myself that both already
+divide their drag/resize delta math by a `scale` prop, which is why
+`<Rnd scale={zoom}>` was the only change `CanvasNode`'s `onDrag`/
+`onDragStop`/`onResizeStop` needed — those bodies are byte-for-byte
+unchanged from Round 2.
+
+**Desktop precedent, and where this deliberately improves on it
+rather than copying it**: `design_canvas.py`'s `zoom_by()`/
+`wheelEvent()` has no zoom bounds at all and two different,
+never-unified step constants (1.2× toolbar buttons, 1.15× Ctrl+wheel);
+no fit-to-screen exists anywhere (confirmed by grep, zero matches);
+and the canvas isn't actually infinite — a fixed
+`QGraphicsScene.setSceneRect(-40, -40, form.width+400, form.height+400)`
+margin. The browser canvas deliberately does all four differently:
+bounded zoom (10%–400%, since an unbounded CSS `scale` is a real
+footgun — blurry/huge DOM — a Qt view transform doesn't have), one
+unified `ZOOM_STEP_FACTOR = 1.2`, a new `computeFitToScreen` (genuinely
+new territory, no desktop equivalent to consult), and truly unbounded
+pan (no scene-rect clamp at all). The one thing kept identical on
+purpose: `lib/alignment.ts`'s snap threshold stays a fixed
+document-space value, never scaled by zoom — confirmed this matches
+`design_canvas.py:531`'s own equivalent, which is likewise
+zoom-independent, so `lib/alignment.ts` itself needed zero changes.
+
+**Rulers/measurement overlays/smart guides have no desktop precedent
+at all** — grepped the entire `pybeans/ui/` tree for `ruler`,
+`measurement`, `smart.?guide`, `equal.?spac`; zero matches anywhere.
+This confirmed 3b is genuinely new design territory, not something to
+port, and is exactly why it was deferred rather than guessed at
+alongside 3a.
+
+**New files**: `frontend/src/lib/viewport.ts` (pure, mirrors
+`alignment.ts`/`geometry.ts`'s no-DOM-types convention) — screen↔
+document conversion (`screenToDocument`/`documentToScreen`), zoom
+clamp/step (`clampZoom`/`zoomIn`/`zoomOut`, `MIN_ZOOM=0.1`/
+`MAX_ZOOM=4`/`ZOOM_STEP_FACTOR=1.2`), and `computeAnchoredZoomPan` —
+the manual equivalent of Qt's `setTransformationAnchor
+(AnchorUnderMouse)`, which CSS has no built-in for: derived from
+solving `anchor == docP * newZoom + newPan` for `newPan` given the
+document point under the anchor before the change. `frontend/src/
+state/useCanvasViewport.ts` — a **standalone hook, not a Context**,
+decided deliberately: unlike `SelectionContext` (read by Canvas/
+ObjectHierarchy/PropertyInspector alike), only `Canvas.tsx`'s own
+subtree needs zoom/pan today, so a Context would be a new
+architectural layer solving a sharing problem that doesn't exist yet —
+mirrors the existing `useTheme.ts` precedent (standalone hook, no
+Context) instead. Exposes `zoomIn`/`zoomOut`/`resetView`/
+`fitToScreen`/`zoomAtPoint`/`zoomByFactor`/`panBy`/`setPan`.
+`zoomByFactor` (not just `zoomAtPoint`) exists specifically so the
+continuous Ctrl/Cmd+wheel handler never needs `zoom` in its `useEffect`
+dependency array (it reads the current zoom fresh via the `setState`
+updater), avoiding a native-listener resubscribe on every tick of a
+zoom gesture.
+
+**`Canvas.tsx` changes**: `.canvas-surface` now sits inside a new
+`.canvas-viewport` wrapper carrying `transform: translate(pan.x,
+pan.y) scale(zoom)`, `transformOrigin: '0 0'`. A new
+`.canvas-grid-layer` sits behind it (reusing the existing
+`GRID_SIZE=10` constant already driving snap-to-grid since Round 1 —
+the grid was invisible until now, Round 1/2 only ever snapped to an
+unseen grid) — this is what gives the "infinite" canvas its visual
+anchor; `backgroundSize`/`backgroundPosition` are computed from
+`zoom`/`pan` in JS, so lines are drawn once in document space and
+appear denser/sparser as zoom changes, matching the desktop grid's own
+non-adaptive rendering. Every existing screen-space mouse computation
+(marquee start/track in `handleMouseDown` and the mousemove/mouseup
+effect, toolbox-drop in `handleDrop`) got a `/ zoom` added — a live
+`getBoundingClientRect()` on the transformed surface already encodes
+pan for free (the rect moves with the element), just not the zoom
+scale, since `getBoundingClientRect()` reports rendered/visual size.
+`GuideLineOverlay`/`MarqueeOverlay` needed **zero** coordinate changes
+— confirmed they're already children of `.canvas-surface`, so they
+inherit the transform for free.
+
+Zoom triggers: a new `ZoomControls` in-file subcomponent (Zoom Out/
+live `%` readout/Zoom In/100%/Fit, styled off the existing
+`.theme-toggle` template) above the canvas; Ctrl/Cmd+`=`/`-`/`0`
+keyboard shortcuts slotted into the existing `handleKeyDown`'s
+`modifier` branch (checked via `event.code`, same `Equal`/`Minus`/
+`Digit0`/Numpad-equivalent reasoning the existing Bracket-key check
+already uses, for the same reason — `event.key` changes with Shift on
+a US layout, `event.code` doesn't); and a native (non-React, `{passive:
+false}`) `wheel` listener attached via `useEffect` — deliberately not
+React's `onWheel` synthetic prop, for guaranteed `preventDefault()`
+behavior, matching this file's existing convention of native
+`window.addEventListener` for anything needing precise event control.
+Ctrl/Cmd+wheel zooms (cursor-anchored, `Math.exp(-deltaY *
+WHEEL_ZOOM_SENSITIVITY)` so trackpad pinch feels continuous rather than
+jumpy per fixed-step tick); plain wheel/trackpad scroll pans
+(`panBy(-deltaX, -deltaY)`). Both branches call `preventDefault()` so
+the browser's own native page-zoom/scroll never also fires.
+
+Pan triggers: Space+drag, mirroring the desktop canvas's own Space →
+`ScrollHandDrag` toggle (`design_canvas.py:136-157`) — CSS has no
+built-in equivalent mode, so this is reimplemented by hand: a
+dedicated `keydown`/`keyup` `useEffect` (separate from the main
+keyboard-shortcut handler, mirroring desktop's own separate Space
+handling) tracks `spaceHeld`, gated on `event.repeat` (the DOM
+equivalent of Qt's `event.isAutoRepeat()`) and the existing
+`isTextEntryElement` focus guard. `spaceHeld` drives
+`disableDragging`/`enableResizing` on every `<Rnd>` (so react-draggable/
+re-resizable never fight a pan-drag) and a `canvas-viewport-grab`/
+`-grabbing` CSS class (`!important`, deliberate — ties in specificity
+against `.canvas-node-locked`'s own selector). A new
+`handleViewportMouseDown` (on `.canvas-viewport`, not
+`.canvas-surface`) starts a pan-drag from **anywhere** in the
+pannable viewport, including the void outside the form — deliberately
+broader than marquee-select's own mousedown handler, which stays
+scoped to `.canvas-surface` alone (see the scope-limitation note
+below).
+
+**Deliberate scope limitation, not an oversight**: marquee-select
+still only starts from within `.canvas-surface`'s own bounds, not the
+surrounding void. Moving the marquee mousedown handler up to the
+viewport level (so it could also start in the void) would break the
+existing `event.target === event.currentTarget` empty-click check for
+the common case of starting a marquee inside the form's own empty
+space — widgets nested inside `.canvas-surface` would need the target
+check to distinguish "clicked the surface itself" from "clicked a
+widget," which stops working cleanly once the handler's own
+`currentTarget` is the much larger viewport instead. Deferred to
+Round 3b rather than fixed blind.
+
+**Testing**: 22 new frontend tests (130 total) — `viewport.test.ts`
+(pure function cases mirroring `alignment.test.ts`'s style, including
+a `computeAnchoredZoomPan` property assertion that the document point
+under the anchor is provably unchanged before/after, not just one
+hand-computed number), `useCanvasViewport.test.ts` (`renderHook`/`act`,
+mirroring `useTheme.test.ts`), and new `Canvas.test.tsx` cases.
+**Deliberately excluded**: full mousedown→mousemove→mouseup
+gesture-sequence tests asserting exact marquee-at-zoom rectangles or
+pan-drag pan values — this file's own header comment already
+documents that class of test as unreliable in jsdom (confirmed by
+reading it before writing any new test), so that coverage instead
+comes from `viewport.test.ts`'s already-thorough pure-math tests (the
+Canvas.tsx handlers are thin wrappers around the same conversion math)
+plus real-browser verification. What *is* covered: keyboard shortcuts
+and button clicks changing the `%` readout, a `fireEvent.wheel` case
+for Ctrl+wheel (asserting both the resulting zoom **and** that
+`dispatchEvent`'s return value is `false`, proving `preventDefault()`
+fired) and for plain wheel (asserting the resulting pan by reading
+`.canvas-surface`'s own `style.transform` string), Fit to Screen (via
+a mocked `getBoundingClientRect()` on the real viewport element,
+cross-checking the wiring against `computeFitToScreen`'s own math, not
+re-proving the math), Space keydown/keyup toggling the grab-cursor
+class (with the same text-input-focus guard the existing nudge tests
+already check), a boolean gate check that space-held suppresses
+marquee-start, and a regression check that arrow-key nudge still
+produces raw, un-scaled deltas after zooming in. One real gotcha found
+while writing the keyboard-shortcut tests, not by inspection: userEvent's
+default US-104-QWERTY `keyMap.js` has **no entries at all** for `=`/
+`Equal` or `-`/`Minus` (confirmed by reading the file directly) — typing
+`{Control>}={/Control}` silently did nothing rather than erroring,
+so the tests use userEvent's `[code]` physical-location syntax
+(`[Equal]`/`[Minus]`/`[Digit0]`) instead, which sets `KeyboardEvent.code`
+directly regardless of whether the character exists in the keymap.
+
+Full verification: `npx tsc -b` and `npm run build` both clean; full
+446-test Python suite re-run and confirmed unaffected (this round is
+entirely frontend). Left for the user's own real-browser check, same
+convention as every prior Canvas.tsx visual/gesture change in this
+project: actual trackpad pinch/wheel zoom feel and whether
+`WHEEL_ZOOM_SENSITIVITY = 0.01` is tuned right, cursor-anchoring
+accuracy in a real layout, Space+drag pan gesture feel and grab/
+grabbing cursor feedback, grid legibility in both themes across the
+zoom range, resize-handle usability at extreme zoom (re-resizable's
+`scale` prop corrects delta math but not the handles' own fixed-px
+CSS size — flagged, not fixed, a polish item), and the zoom-controls
+toolbar's overall layout.
+
+### 10d. ✅ Phase 10 Round 3b — rulers, measurement overlays, Alt fine-movement, marquee-in-the-void (2026-09-17)
+
+The last piece of Phase 10's original roadmap line item. Round 3a
+deliberately deferred four things: rulers, a live drag/resize
+measurement overlay, an Alt fine-movement modifier, and fixing
+marquee-select to also work in the pannable void outside the form
+(3a's own `event.target === event.currentTarget` check on
+`.canvas-surface` made that impossible without breaking the "click
+inside the empty form" case). This round builds all four, closing out
+Phase 10 as scoped.
+
+Researched via a `Plan` agent given full first-hand context of the
+just-written Round 3a code, then two load-bearing claims were
+spot-verified directly against `node_modules` source rather than
+trusted from the design pass alone — the same "verify, don't just
+accept an agent's summary" discipline this project applies throughout:
+confirmed `node_modules/react-rnd/lib/index.d.ts` exposes a live
+`onResize?: RndResizeCallback` prop (distinct from `onResizeStart`/
+`onResizeStop`, mirroring the live `onDrag` this file already uses for
+guide lines) — this is what the resize half of the measurement overlay
+hooks into; and confirmed `.canvas-grid-layer` already has
+`pointer-events: none` (`index.css`, set during Round 3a), which is
+what makes a true void-area click fall through cleanly to
+`.canvas-viewport` as `event.target`.
+
+**No desktop precedent for rulers, measurement overlays, or Alt
+fine-movement** — confirmed by exhaustive grep of `pybeans/ui/`
+(zero matches for "ruler"/"measurement", and `nudge_selected()` only
+ever reads `ShiftModifier`, never Alt). All three are new design
+territory this round had to invent from scratch, not port.
+
+**New files**: `frontend/src/lib/ruler.ts` (pure, mirrors
+`alignment.ts`/`viewport.ts`) — `chooseTickInterval(zoom, minSpacing?)`
+picks the smallest "nice" 1/2/5×10ⁿ document-space interval whose
+on-screen spacing stays ≥50px at the given zoom, deliberately
+independent of `GRID_SIZE`'s snap increment (a ruler label of "37" has
+no relation to whether 37 is grid-aligned, matching how Figma/
+Illustrator's ruler and snap-grid are already independent settings);
+`generateRulerTicks()` pins ticks to fixed document-space multiples of
+that interval via integer index (`i * interval`, not accumulated by
+`+=`, so float drift can't creep in across many ticks) — a ruler's
+"100" tick always sits over document x=100 regardless of pan, only its
+on-screen position moves; `axisScreenToDocument`/`axisDocumentToScreen`
+are thin per-axis wrappers reusing `lib/viewport.ts`'s
+`screenToDocument`/`documentToScreen` rather than reimplementing
+zoom/pan math. `frontend/src/lib/measurement.ts` (pure):
+`formatMeasurementLabel()` — `"x, y"` for a move, `"width × height"`
+for a resize, both rounded.
+
+**Rulers render as plain DOM `<div>`s, not Canvas2D or SVG** — a
+deliberate, considered choice: matches this file's own existing
+`GuideLineOverlay`/`MarqueeOverlay` technique (already absolutely-
+positioned divs), keeps tick/label colors on the existing CSS
+custom-property tokens with zero color-space conversion, and avoids
+adding a native-binding dependency (the `canvas` npm package) in a
+project that has already been burned once by exactly that failure mode
+(`vite@8`/rolldown's native-binding resolution bug, `CLAUDE.md`'s
+Testing section). A new `Ruler` in-file subcomponent (mirroring
+`ZoomControls`/`GuideLineOverlay`/`MarqueeOverlay`'s existing
+convention of small presentational subcomponents living in
+`Canvas.tsx` itself) renders tick divs plus a marker div for the
+current mouse position; a new `.canvas-ruler-grid` (CSS grid: corner
+spacer, two `Ruler`s, `.canvas-viewport` in the bottom-right cell)
+wraps the existing viewport. Deliberately no minor (unlabeled)
+sub-ticks this round — a single labeled tier keeps DOM node count low
+and scope tight; flagged as an easy follow-up, not an oversight.
+
+**The measurement overlay** (`MeasurementOverlay`, another new in-file
+subcomponent) shows a live `"x, y"` tooltip while dragging and
+`"width × height"` while resizing, positioned in the same
+document-space coordinate frame as `GuideLineOverlay`/`MarqueeOverlay`
+(a child of `.canvas-surface`, inheriting its pan/zoom transform for
+free) — but unlike a guide *line*, this has readable *text* that must
+not visually grow/shrink with zoom, so it counter-scales by `1/zoom`
+with `transformOrigin: 'top left'` (pivoting the counter-scale around
+the same point `left`/`top` already placed it at), and its `+6px` gap
+below the widget is likewise divided by zoom — a bare document-space
+`+6` would otherwise render as `6 × zoom` actual screen px, growing/
+shrinking the gap instead of holding it at a constant ~6 screen px.
+`CanvasNode`'s `<Rnd>` gained a live `onResize` callback alongside the
+existing `onResizeStart`/`onResizeStop`, and `onDrag` (already used for
+live alignment-guide computation) now also reports a live measurement.
+A new `onMeasurementChange` prop threads through both `CanvasNode`
+call sites exactly like `onGuidesChange` already does — including
+inheriting the *same* known nested-widget coordinate-frame limitation
+`onGuidesChange` already has (parent-relative geometry, only correctly
+anchored for top-level widgets — already documented in `CLAUDE.md`'s
+Known gaps).
+
+**Alt fine-movement**: holding Alt during a drag or resize bypasses
+both grid snap and alignment-guide snap for that one gesture,
+committing the raw position/size for pixel-perfect freeform placement
+— the Figma/Sketch/Illustrator convention, chosen deliberately since no
+desktop precedent exists to consult. A new `altKeyOf(event)` helper is
+a direct sibling of the existing `shiftKeyOf()` (same event-union
+reasoning — `.altKey` is equally reachable on the same
+`MouseEvent | TouchEvent` union `onDrag`/`onDragStop`/`onResizeStop`
+already receive). `onDrag` also suppresses live guide lines under Alt
+(showing a guide that then won't apply at drop would be misleading).
+`MIN_WIDGET_SIZE` clamping stays unconditional even under Alt in
+`onResizeStop` — that floor is a UX guard against degenerate 0-size
+widgets, unrelated to snapping, so Alt must not bypass it. **Decision:
+no Alt+Arrow keyboard binding** — plain arrow-key nudge is already 1px,
+the finest increment this integer-pixel geometry model has
+(`GRID_SIZE=10`, `MIN_WIDGET_SIZE=16` — no fractional-pixel precedent
+anywhere), so there's nothing "finer" for Alt+Arrow to do; the
+roadmap's original "Shift/Alt fine-movement modifiers" wording is read
+as two separate bindings across two separate gesture types (Shift on
+keyboard nudge, already shipped in Round 1; Alt on mouse drag, this
+round), not two keyboard bindings — a considered, cited deviation from
+a literal reading, not an omission.
+
+**Marquee-in-the-void**: the old `handleMouseDown` (bound to
+`.canvas-surface`'s own `onMouseDown`, gated on
+`event.target === event.currentTarget`) is deleted entirely. Its logic
+is merged into a rewritten `handleViewportMouseDown` (bound to
+`.canvas-viewport`, which already owned pan-start) — JSX can't carry
+two `onMouseDown` props on the same element, so pan-start and
+marquee-start had to share one handler regardless. A new `surfaceRef`
+(alongside the existing `surfaceOffsetRef`) lets the merged handler
+distinguish three cases via one check,
+`event.target !== event.currentTarget && event.target !== surfaceRef.current`:
+a true void click (`target === currentTarget`, since
+`.canvas-grid-layer`'s pre-existing `pointer-events: none` lets it
+fall straight through to the viewport), a click on the form's own
+empty background (`target === surfaceRef.current`), or a click on an
+actual widget (neither) — only the third case is excluded, so both of
+the first two now correctly start a marquee where previously only the
+second did. Zero changes were needed to the marquee mousemove/mouseup
+effect itself — it only reads `surfaceOffsetRef.current`/
+`marqueeStart`/`zoom`/`doc`, all unchanged in shape.
+
+**Testing**: 24 new frontend tests (149 total) — `lib/ruler.test.ts`
+(pure, mirrors `alignment.test.ts`'s style: `chooseTickInterval` at
+representative zooms with hand-computed values plus a property check
+that `chooseTickInterval(zoom) * zoom >= DEFAULT_MIN_TICK_SPACING_PX`
+holds across the full `MIN_ZOOM`..`MAX_ZOOM` range, mirroring Round
+3a's own property-style `computeAnchoredZoomPan` test;
+`generateRulerTicks` confirming ticks stay pinned to fixed document
+multiples after panning, an explicit named invariant, not just
+incidentally true — one test's initial "empty array for a zero-length
+viewport" assumption was itself wrong, caught by actually running it:
+`startDoc === endDoc === 0` means `firstIndex === lastIndex === 0`, so
+the real, correct behavior is a single boundary tick, not an empty
+array — fixed by asserting the real behavior instead of the
+assumption), `lib/measurement.test.ts` (pure), and new
+`Canvas.test.tsx` cases following this file's own established
+discipline (single synthetic events / click-based interactions only,
+never a multi-event drag-gesture sequence, per its own header comment
+and Round 3a's precedent) — ruler tick-label rendering and the
+mouse-position marker (both via the same `getBoundingClientRect`
+mocking + a `window` `resize` event to re-trigger the viewport-size-
+measuring effect against the mock), and four marquee-in-the-void cases
+(void mousedown now starts a marquee — the literal bug fixed;
+surface-empty-background mousedown still does — the pre-existing case
+must keep working; an actual widget mousedown never does — regression
+guard; space-held void mousedown pans instead — extends Round 3a's
+existing space-wins-over-marquee coverage to this new code path). All
+50 tests in `Canvas.test.tsx` passed on the first real run after
+implementation, a signal the design's two spot-verified claims (react-
+rnd's `onResize`, the grid layer's `pointer-events: none`) held up in
+practice, not just on paper.
+
+Left for the user's own real-browser check, same discipline as every
+prior visual/gesture change in this project: Alt-drag-disables-snap's
+actual behavior (only reachable through `<Rnd>`'s real internal mouse
+sequencing, which jsdom can't simulate — `altKeyOf` itself is trivial
+enough not to need its own unit test, mirroring `shiftKeyOf`'s own
+untested status); the full marquee-from-the-void drag-to-selection
+result; ruler tick legibility/density and marker-tracking smoothness
+across the real zoom range; and whether the measurement overlay's
+counter-scale reads correctly at extreme zoom.
+
+Full verification: `npx tsc -b` and `npm run build` both clean; full
+446-test Python suite re-run and confirmed unaffected (this round is
+entirely frontend, no Python changes).
+
+### Bug fix — dark-mode invisible text in every generated app (2026-09-04)
+
+Not a Phase 10 browser-canvas item — a real, product-wide bug in
+`pybeans/design/theme.py`, found while helping the user debug a
+separate generated project ("CALCI", a calculator app) that reported
+button/field text "wouldn't be visible." Root-caused by actually
+running a generated app for real and grabbing a `QWidget.grab()`
+screenshot (twice — the first attempt used `QT_QPA_PLATFORM=offscreen`
+for a quick headless check, which turned out to have **zero fonts
+registered at all** in this sandbox, a dead end that had to be ruled
+out before trusting any further screenshot; the real repro needed the
+native `windows` Qt platform, which has 286 real fonts).
+
+**The bug**: `theme.py`'s `_field_qss()` — the shared QSS template for
+`QLineEdit`, `QTextEdit`, `QComboBox`, and every `QSpinBox`/
+`QDateEdit`/`QTimeEdit`/`QDateTimeEdit` — set `background-color:
+#ffffff` but never set `color` in the same (enabled, non-`:disabled`)
+rule. In Qt's QSS engine, a widget that gets *any* explicit
+`background-color` from a stylesheet is "opted in" to stylesheet
+painting for that property, but properties the stylesheet doesn't
+mention still fall back to the ambient `QApplication` palette — and
+on a dark-mode Windows machine (confirmed via the
+`AppsUseLightTheme` registry value being `0` on the machine this was
+found on) that ambient text color is light/white. White text on an
+explicitly-white background = completely invisible, even though the
+widget's `.text()` value was always correct the whole time (this is
+purely a paint-layer bug, not a data/logic bug — confirmed by reading
+`SCREEN.text()` alongside every screenshot). The same gap existed in
+`_LISTWIDGET_QSS`, `_TABLEWIDGET_QSS` (+ its `QHeaderView::section`),
+`_PROGRESSBAR_QSS`, and `QTabBar::tab`'s unselected-tab rule.
+
+**Why this was never caught before**: `theme.py`'s own docstring says
+it's the *single* source of truth for both the live Design Canvas
+(`widget_factory.py`) and every generated app (`python_generator.py`)
+— but nothing in this project's test suite renders real pixels and
+inspects them; `tests/test_theme.py` only checked brace-balance and
+registry-key validity, never that a background implies a matching
+text color. This is exactly the kind of bug that requires the "real
+screenshot, not just a passing test" verification discipline this
+project has leaned on repeatedly (Phase 8's welcome-screen gradient,
+Phase 9/10's canvas rounds) — a `QWidget.grab()` on a light-mode
+machine, or any test that only reads `.text()`/`.styleSheet()` instead
+of actual rendered pixels, would never have surfaced this.
+
+**Fix**: added a new `FIELD_TEXT = "#1a1a1a"` constant and an explicit
+`color: {FIELD_TEXT}` line to every affected rule
+(`pybeans/design/theme.py`). Because `theme.py` is the shared source
+for both surfaces, this one fix reaches the live Design Canvas *and*
+every future generated app simultaneously — no separate
+`widget_factory.py` change needed. New regression test in
+`tests/test_theme.py` (`test_text_bearing_widgets_set_an_explicit_
+color_alongside_their_background`) asserts every text-rendering
+widget's base rule carries both `background-color` and `color`
+together, so this specific bug class can't silently return; deliberately
+exempts `:hover`/`:pressed`/`:focus` pseudo-state overlays, which
+correctly rely on QSS cascade to inherit `color` from their
+un-pseudo-classed base rule rather than needing their own.
+
+**Verification**: existing `ui/ui_main_page.py` files in two
+already-generated projects (CALCI, and a newly-built "CustomCalculator"
+test project — see below) were regenerated by calling
+`codegen.service.generate_multipage_project_source()` directly against
+the already-saved `project.pybeans.json` (the same call the desktop
+app's own "Regenerate Code" action makes), then re-run for real and
+re-screenshotted — text visibly present after, confirmed absent
+before, on the same dark-mode machine. Full Python suite (446 tests)
+stays green.
+
+**Built alongside this fix, to validate it and to answer the user's
+own request to "build a custom calculator with all basic math
+operations"**: a new project, `CustomCalculator` (sibling to CALCI in
+`~/Downloads`), built entirely through PyBeans' own real API layer —
+`ProjectManager.create_project()` + `DesignDocument.add_widget()` (16
+widgets: a read-only `SCREEN` QLineEdit + digit/operator/CLEAR/equals
+buttons in a standard 4-column calculator grid) + `ProjectManager.
+save_project()` + `generate_multipage_project_source()` — the exact
+same call sequence the desktop `MainWindow`/property inspector drive,
+just scripted instead of clicked through, since driving the actual
+Qt GUI interactively isn't available in this environment. Hand-written
+`logic/main_page.py` supports all four basic operations (+, −, ×, ÷)
+plus decimal input, sequential (no-precedence) chaining, CLEAR, and a
+divide-by-zero guard that shows an error and resets instead of raising
+— verified via 12 direct assertions on `SCREEN.text()` after simulated
+button clicks (not just "it runs"): every operation, a decimal result,
+a chained expression, divide-by-zero recovery, CLEAR, and a
+leading-zero-replacement edge case that was itself found and fixed
+during this same verification pass (typing `0` then `5` produced `"05"`
+before the fix, `"5"` after).
+
+11. ✅ **Phase 11 — Component Tree Polish** (2026-09-17): the next
+    named phase on `docs/ROADMAP.md` once Phase 10 closed out —
+    breadcrumb navigation, drag-to-reparent, and collapse/expand state
+    for `frontend/src/components/ObjectHierarchy.tsx`. A single,
+    self-contained component (unlike Phase 10's canvas work, which
+    touched coordinate math across the whole file), so this round was
+    explored directly rather than via `Explore`/`Plan` subagents —
+    every relevant file was read first-hand before any design decision
+    was made.
+
+    **Desktop precedent checked directly**
+    (`pybeans/ui/panels/object_hierarchy.py`) before designing anything
+    — useful context, not a mandate to copy: desktop's own tree is
+    *also* always fully expanded (`refresh()` calls `self._tree.
+    expandAll()` unconditionally, no collapse state persists anywhere)
+    and has *no* breadcrumb at all (confirmed, no such code exists) —
+    both genuinely new territory for either surface, not something to
+    port. Desktop *does* support drag-to-reparent, via Qt's built-in
+    `QTreeWidget.DragDropMode.InternalMove` — after Qt's own internal
+    reorder, the code reads back each dragged item's new parent/index
+    and calls `document.reparent_widget()`. No browser equivalent
+    exists for that Qt-internal mechanism, so the browser side is
+    hand-rolled via plain HTML5 native `draggable`/`dragstart`/
+    `dragover`/`drop` events — the same convention `Toolbox.tsx`
+    already established for toolbox→canvas drag, not a DnD library.
+
+    **Zero backend changes needed** — `pybeans/design/model.py`'s
+    `reparent_widget(node_id, new_parent_id, index)` was already
+    exposed via `api.reparentWidget()` (`frontend/src/api/client.ts`)
+    and already wired into `App.tsx`'s `handleReparentWidget` for
+    `Canvas.tsx`'s Phase 10 z-order feature — this phase just threads
+    that *same* existing handler to a second consumer. Confirmed by
+    reading `model.py` directly before relying on it: `reparent_widget`
+    already raises `DesignError` for self-reparenting and any
+    descendant-cycle case (`node_id == new_parent_id or self.
+    _is_descendant(new_parent_id, node_id)`), and already recomputes a
+    moved widget's x/y so it stays visually in the same absolute
+    position when it changes containers. This is why no client-side
+    cycle-detection was built — duplicating that validation client-side
+    would just be logic to keep in sync with the server's own, and
+    `App.tsx`'s existing `runAction` wrapper already surfaces any
+    `ApiError` through the existing `error-banner` UI. The only
+    client-side guard is the free one: skip the API call entirely when
+    a drop target is the same node as the one being dragged.
+
+    **New `frontend/src/lib/tree.ts::findPath(root, nodeId)`**
+    (root-to-node inclusive chain, a direct sibling of the existing
+    `findNode`/`findParent`/`allNodes`, same recursive-DFS style,
+    returns `null` for an unknown id mirroring `findNode`'s own
+    contract) powers the breadcrumb. **New
+    `HIERARCHY_NODE_DRAG_MIME_TYPE`** (`frontend/src/lib/dnd.ts`,
+    alongside the existing `WIDGET_DRAG_MIME_TYPE`) — deliberately a
+    *different* MIME type from the toolbox's own: the toolbox's type
+    carries a `widget_type` id (create a new widget), a hierarchy-row
+    drag carries a `node_id` (move an existing one) — reusing the same
+    type would risk `Canvas.tsx`'s `handleDrop` misinterpreting a stray
+    hierarchy-row drag as "create a new widget of type `<node_id>`" if
+    it ever landed over the canvas.
+
+    **Collapse/expand state and drag-hover highlighting are local
+    `useState` inside `ObjectHierarchy` itself, not a Context** — the
+    same "no Context without a concrete cross-component need" reasoning
+    Phase 10 Round 3a used for `useCanvasViewport`; nothing outside
+    this component needs to know which nodes are collapsed. Clicking a
+    breadcrumb segment both selects that node and un-collapses *that
+    node's own* ancestors (removes their ids from the `collapsed` set)
+    — this is what makes the breadcrumb and collapse features actually
+    cooperate: selecting a node via its breadcrumb is only useful if
+    the newly-selected row is guaranteed visible afterward, not still
+    hidden behind a collapsed ancestor.
+
+    **Deliberate v1 scope limit**: dropping a widget onto a hierarchy
+    row reparents it as that row's *last child* (`index: null`, which
+    the existing API already treats as "append" — confirmed via
+    `model.py`'s own `reparent_widget` body), not a precise before/
+    after sibling position. Precise sibling ordering via a drop-
+    indicator line needs cursor-position tracking within a row plus a
+    rendered insertion marker — real, separable complexity — and
+    sibling reordering is *already* covered by the existing Ctrl+]/[
+    z-order shortcuts (Phase 10 Round 2). The literal gap this phase's
+    roadmap wording names is "reparent," not "reorder," so this was
+    scoped to close exactly that gap. A new "Page Root" pseudo-row
+    (labelled from `document.root.object_name`, rendered above the
+    top-level list) is both a visual anchor and the *only* way to drag
+    a nested widget back out to the top level — every other drop target
+    is itself nested, so without it there'd be no "drop into nothing"
+    gesture available in a tree view at all. A locked widget's row is
+    not draggable (`draggable={!node.locked}`), consistent with locked
+    already preventing canvas drag/resize.
+
+    **CSS note**: `.hierarchy-row > button:first-child`'s old
+    `:first-child`-based selector (targeting the row's name button to
+    give it `flex: 1`) broke once a collapse-toggle button (or a
+    same-width spacer, for a leaf node) started coming first in the
+    row — fixed by giving the name button its own `.hierarchy-node-name`
+    class and re-targeting the CSS rule at that instead, more robust
+    against DOM-order changes than a positional selector regardless.
+
+    **Testing**: 15 new frontend tests (164 total) — 3 new `findPath`
+    cases in `lib/tree.test.ts`, 12 new `ObjectHierarchy.test.tsx`
+    cases (collapse/expand toggling, breadcrumb rendering for a single
+    vs. no/multi selection, drag-to-reparent onto another row/the Page
+    Root row/itself, and the locked-row-not-draggable guard). The
+    drag-to-reparent tests use a **shared, hand-built `dataTransfer`
+    stub object** (a plain `{setData, getData}` implementation) passed
+    to *both* a `fireEvent.dragStart` and a subsequent `fireEvent.drop`
+    call — jsdom's own native `DataTransfer` is incomplete, but a real
+    HTML5 drag operation carries exactly one `DataTransfer` instance
+    from `dragstart` through to `drop`, so supplying the same stub
+    object to both synthetic events faithfully reproduces that data
+    path regardless of what jsdom itself implements; this is a
+    genuinely reliable technique (unlike a real mouse-drag *gesture*
+    sequence, which this project has repeatedly flagged as unreliable
+    in jsdom) since native HTML5 DnD events are discrete, individually-
+    dispatchable DOM events, not a library's own internal multi-event
+    mouse tracking. Two real test-authoring mistakes were caught by
+    actually running the tests, not assumed correct: (1) an initial
+    3-level-deep test tried `getByTitle('Collapse')`/`getByRole(
+    'button', {name: /^level1/})` unscoped and hit "multiple elements
+    found" — the breadcrumb renders its *own* same-named segments
+    (e.g. a "level1" button) independent of what the tree itself shows,
+    so a query has to be scoped to `.hierarchy-node-name` specifically
+    to mean "the tree's own row," not "anything on the page with this
+    text"; (2) asserting a collapsed node's row was gone via a bare
+    `screen.queryByText(...)` initially failed for the *opposite*
+    reason — the breadcrumb keeps showing a node's name regardless of
+    whatever the tree's own collapse state is doing, since it's derived
+    from the current selection, not from what's currently rendered in
+    the tree — so "is this text gone from the page" and "is this row
+    gone from the tree" are two different, easily-conflated questions
+    whenever a breadcrumb and a tree can both mention the same node's
+    name at once.
+
+    Full verification: `npx tsc -b` and `npm run build` both clean;
+    full 446-test Python suite re-run and confirmed unaffected (this
+    phase is entirely frontend, reusing an already-tested, already-wired
+    backend endpoint — no Python changes at all). Left for the user's
+    own real-browser check, same discipline as every prior round: actual
+    drag-and-drop *feel* in the hierarchy panel (jsdom's `dataTransfer`
+    simulation is a reliable proxy for the data path, not for cursor/
+    drop-indicator feel), and whether the Page Root drop target and the
+    drag-over highlight read clearly.
+
+12. ✅ **Phase 12 — Property Inspector Overhaul** (2026-09-17): the
+    next named phase after Phase 11 closed out — a sectioned panel
+    (Layout/Appearance/Typography/Behavior/Responsive) replacing
+    `frontend/src/components/PropertyInspector.tsx`'s flat
+    per-`PropertySpec` list. Explored directly again (full reads of
+    the current component, its test file, the desktop equivalent, and
+    every `PropertySpec` currently registered in
+    `pybeans/design/widget_registry.py`), no `Explore`/`Plan`
+    subagents needed for a single-component change this size.
+
+    **Desktop precedent checked directly**
+    (`pybeans/ui/panels/property_inspector.py`) — informs the design,
+    not copied wholesale: desktop already groups fields into
+    `QGroupBox`es, but its grouping is *structural* (General = name +
+    x/y/width/height + visible; Properties = the same flat list this
+    phase replaces; Navigation = the click-to-page combo; Signals = a
+    disabled, informational list with an explanatory note for a
+    not-yet-built feature), not the *semantic-by-purpose* grouping the
+    roadmap asks for here. Two things carried over directly regardless:
+    (1) desktop's General group already has x/y/width/height fields —
+    a real, separate gap found while reading it, since the **browser**
+    Property Inspector had no geometry fields at all before this phase
+    (only canvas drag/resize could move/resize a widget); closing that
+    gap is what makes the new Layout section non-empty for every widget
+    type, not just the few whose registered properties happen to be
+    layout-ish. (2) desktop's Signals group's honest "not yet
+    functional, here's when it arrives" treatment is the model for this
+    phase's own **Responsive** section — no breakpoint/responsive data
+    model exists anywhere in this codebase yet (that's Phase 15), so
+    Responsive is a static, disabled placeholder with an explanatory
+    note, not a section that looks interactive but silently does
+    nothing.
+
+    **No backend schema change** — `PropertySpec` (Python and
+    `frontend/src/api/types.ts` alike) gained no `section` field. New
+    `frontend/src/lib/propertySections.ts` (pure, mirrors the
+    established `alignment.ts`/`geometry.ts`/`tree.ts`/`ruler.ts`/
+    `measurement.ts` convention): a `Record<string, PropertySection>`
+    lookup table built by reading `widget_registry.py` in full and
+    individually classifying **every** property name currently
+    registered across all 24 widget types — not a name-pattern
+    heuristic that could misclassify an oddly-named future property —
+    with `sectionOf()` falling back to `'behavior'` for anything not
+    yet in the table (the least-wrong bucket: a widget's displayed
+    text/items/dates and its enabled/checked state are both
+    fundamentally about runtime content/state, and the roadmap's four
+    named sections have no separate "Content" bucket to put them in
+    instead).
+
+    **`PropertyForm`, a new inner component keyed by `node.node_id`**:
+    the outer `PropertyInspector` component's own `useState` hooks
+    would NOT reset just because a `key` prop changes on JSX it
+    *returns* (a `key` only affects reconciliation of the subtree a
+    *parent* renders, and `PropertyInspector`'s own instance never
+    unmounts just by changing what it returns) — confirmed by reasoning
+    through React's reconciliation model before writing the code, not
+    assumed. So the section-collapse `useState<Set<string>>` had to
+    live in a genuinely separate child component,
+    `PropertyForm`, rendered as `<PropertyForm key={node.node_id}
+    .../>` *from* `PropertyInspector`, which is what makes React
+    actually discard and recreate it (and its local state) on every
+    newly-selected node — this also subsumed the existing Object Name
+    field's own pre-existing `key`-remount trick for its uncontrolled
+    `defaultValue`, so both concerns (fresh uncontrolled inputs, fresh
+    collapse state) now reset together via the same mechanism instead
+    of needing a separate effect to keep them in sync.
+
+    **New Layout fields, not `PropertySpec`-driven**: `x`/`y`/`width`/
+    `height` are first-class `WidgetNode` fields, rendered
+    unconditionally by a new `GeometryFields` subcomponent ahead of any
+    registry-driven Layout properties. Two new props,
+    `onMoveWidget`/`onResizeWidget` — `App.tsx` already had
+    `handleMoveWidget`/`handleResizeWidget` defined and passed to
+    `Canvas.tsx`; this phase just threads the *same* existing handlers
+    to a second consumer, exactly like Phase 11 threaded
+    `handleReparentWidget` to `ObjectHierarchy`. Committed onBlur,
+    matching the existing `int` `PropertyField` control's own
+    convention (not per-keystroke). Disabled
+    (`disabled={node.locked}`) specifically because locked's documented
+    meaning (Phase 10 Round 2) is "prevents drag/resize" — not a
+    blanket "locked disables every property," so a locked button's
+    *text* stays editable, only its geometry doesn't.
+
+    **Section visibility**: Layout always renders (the geometry fields
+    guarantee it); Appearance/Typography/Behavior render only when the
+    current widget type has ≥1 matching property (verified directly:
+    the existing `QPushButton` test fixture has only `text`/`enabled`,
+    both Behavior, so Appearance/Typography correctly render nothing
+    for it) — a `QCalendarWidget`-shaped widget with only
+    `selected_date` would otherwise show two empty section headers for
+    no reason. `PropertyField`'s own per-`PropertyKind` rendering
+    (7 kinds → 7 HTML controls) is completely unchanged — this phase
+    only reorganizes *which header* a property renders under, never
+    *how* it renders.
+
+    **Testing**: 12 new frontend tests (176 total) —
+    `lib/propertySections.test.ts` (every currently-registered property
+    name classified as expected, plus the unknown-name fallback) and 8
+    new `PropertyInspector.test.tsx` cases (geometry fields render/
+    commit on blur, locked disables only geometry, a fixture spanning
+    all four sections lands each property under the right header, a
+    section with nothing to show doesn't render its header, section
+    collapse/expand, and the Responsive placeholder having zero
+    interactive controls). All 16 tests in the file — the 8 pre-existing
+    plus the 8 new — passed on the very first real test run after
+    implementation, a signal the `PropertyForm`-remount reasoning above
+    held up in practice, not just on paper.
+
+    Full verification: `npx tsc -b` and `npm run build` both clean;
+    full 446-test Python suite re-run and confirmed unaffected (this
+    phase is entirely frontend, reusing `onMoveWidget`/`onResizeWidget`
+    handlers already exercised by `Canvas.tsx` — no Python changes at
+    all). Left for the user's own real-browser check, same discipline
+    as every prior round: whether the section grouping and collapse/
+    expand interaction actually reads well visually, and whether the
+    Responsive placeholder's muted styling reads as clearly
+    non-interactive rather than just "not filled in yet."
+
+13. 🚧 **Phase 13 — Auto-Layout Engine** (Units 1-2, 2026-09-17): the next
+    named phase after Phase 12, explicitly flagged on `docs/ROADMAP.md`
+    as large ("will likely need its own sub-units when scoped for
+    real"). This entry covers Unit 1 only — the smallest coherent,
+    checkpoint-able slice, the same shape as Phase 9's own Unit 1
+    ("just the backend skeleton") or Phase 10 Round 1 ("just
+    multi-select").
+
+    **What already existed, checked directly before writing anything
+    — this reshaped the scope significantly from a blank-slate reading
+    of the roadmap line**: `WidgetNode.layout_mode: str | None`
+    (`pybeans/design/model.py`) was already a first-class, already-
+    serialized field. `pybeans/design/layout_engine.py`'s
+    `apply_layout(container, spacing=8, margin=12)` already implemented
+    all four modes (`horizontal`/`vertical`/`grid`/`form`) as a
+    one-shot, editor-time rearrange — confirmed against this project's
+    own already-documented design decision ("Layout Management (FR-010)
+    is editor-time, not live... don't try to make the canvas do live
+    re-flow, that's the wrong layer for it"), not a live/continuous
+    reflow to build. `pybeans/codegen/python_generator.py` already
+    emitted real `QVBoxLayout`/`QHBoxLayout`/`QGridLayout`/
+    `QFormLayout` code for any container with `layout_mode` set — the
+    *generated app* already re-flows live at runtime, exactly what
+    SRS 2.1 wants, with zero changes needed here. Desktop already had a
+    UI for this: `design_canvas.py`'s `apply_layout_to(node_id, mode)`
+    (a layout-mode combo box, gated to `CONTAINER_TYPES` widgets or the
+    root). **The browser had none of this wired up at all** — confirmed
+    by grepping the whole `frontend/src` tree: zero references to
+    `layout_mode`/`apply_layout` anywhere outside test fixtures and the
+    bare type declaration in `api/types.ts`. This was the actual gap
+    Unit 1 closes — not a new capability, the same "close the desktop/
+    browser gap" shape as most of Phase 11/12's own scope.
+
+    **Also confirmed, and why it's explicitly deferred rather than
+    attempted this round**: no per-container spacing/margin/gap/
+    alignment/justification/min-max/aspect-ratio customization exists
+    *anywhere* yet — not even on desktop. `apply_layout()`'s `spacing`/
+    `margin` are call-site parameters, but every real caller
+    (`design_canvas.py`, `python_generator.py`) always invokes it with
+    the hardcoded module defaults (`DEFAULT_SPACING=8`,
+    `DEFAULT_MARGIN=12`); nothing exposes these as user-editable values
+    in either surface. This is the literal novel part of the roadmap's
+    Phase 13 line ("padding/margin/gap... as a real editable container
+    property") and needs new work on the Python model *and* both UIs —
+    genuinely bigger than Unit 1, correctly identified as its own
+    follow-on unit rather than folded in here.
+
+    **New `ProjectSession.set_layout_mode(node_id, mode)`**
+    (`pybeans/server/session.py`) mirrors `set_locked`/`set_visible`'s
+    exact shape (find node, mutate, commit undo snapshot, return the
+    node) — find-mutate-commit-return, not a new pattern. Validates via
+    `get_spec(node.widget_type).is_container`, raising `SessionError`
+    for a non-container target (mirroring desktop's own
+    `CONTAINER_TYPES` gate — no root special case needed here, since
+    the browser's "Page Root" pseudo-row from Phase 11 is a drop target
+    only, never a selectable/inspectable node) and for an unsupported
+    mode string (`apply_layout()`'s own `ValueError`, caught and
+    re-raised as `SessionError`, matching the existing `raise
+    SessionError(str(exc)) from exc` pattern already used elsewhere in
+    this file). New `PATCH /widgets/{node_id}/layout-mode`
+    (`pybeans/server/routes/widgets.py`), same shape as `set_locked`/
+    `set_visible`'s routes immediately above it in the file.
+
+    **Frontend**: new `frontend/src/lib/layout.ts` (`LAYOUT_MODES`,
+    duplicating `layout_engine.py`'s `SUPPORTED_MODES` client-side as a
+    small stable constant — the same convention `GRID_SIZE`/
+    `MIN_WIDGET_SIZE` already established, not a new endpoint just to
+    fetch a 4-item enum). New `LayoutModeField` in
+    `PropertyInspector.tsx`, rendered first inside the Layout section
+    (Phase 12) — the section already existed and was exactly the right
+    conceptual home — shown only when `spec?.is_container`, committing
+    immediately on change (matches the existing `choice`-kind
+    `PropertyField` convention; a `<select>` has no per-keystroke
+    concern an `onBlur` text field has). `App.tsx`'s new
+    `handleSetLayoutMode` follows the same call-then-`refreshDocument()`
+    shape every other mutation handler already uses — **no new
+    `Canvas.tsx` rendering logic was needed at all**: since layout
+    application is one-shot server-side, the canvas just re-renders
+    with the already-recomputed x/y/width/height like any other
+    document update.
+
+    **Testing**: 4 new Python tests (450 total,
+    `tests/test_server_api.py`) — a container's children actually
+    rearrange (asserted via real x/y comparison, not just that the
+    call succeeds), `mode: null` clears without moving anything, a
+    non-container target and an unsupported mode string both return a
+    clean 400. 5 new frontend tests (181 total,
+    `PropertyInspector.test.tsx`) — the select renders/reflects
+    `layout_mode` only for a container fixture, selecting a mode or
+    "None" calls `onSetLayoutMode` with the right value immediately
+    (not debounced), and it's absent entirely for a non-container
+    fixture. All new tests in both languages passed on the first real
+    run after implementation. Beyond the automated suites: a real
+    end-to-end check against a live `uvicorn` process (this project's
+    own established convention whenever a new server route ships) —
+    created a container with two children via real HTTP calls, set its
+    layout mode, confirmed the children's x/y actually rearranged in
+    the response, then confirmed `layout_mode` and the rearranged
+    geometry both survive a real save → close → reopen round trip
+    reading the actual saved `project.pybeans.json`. Run against an
+    isolated `AppDatabase` in a tempdir, never the real per-user one,
+    and the tempdir was deleted afterward.
+
+    **Unit 2 (same day)**: per-container `layout_spacing`/
+    `layout_margin` as real, stored, editable values — the literal
+    novel part of the roadmap's Phase 13 line ("padding/margin/gap...
+    as a real editable container property"), confirmed at the start of
+    Unit 1 to not exist anywhere yet, not even on desktop (every real
+    `apply_layout()` caller always invoked it with the hardcoded module
+    defaults).
+
+    **New shared helpers, `layout_engine.py::resolve_spacing()`/
+    `resolve_margin()`**: fall back to `DEFAULT_SPACING`/`DEFAULT_MARGIN`
+    when a container's own `layout_spacing`/`layout_margin` field is
+    `None` — used by *both* `apply_layout()` itself and
+    `python_generator.py`'s codegen, the one piece of genuinely new
+    shared logic this unit needed; everything else is call-site
+    plumbing reusing it. `apply_layout()`'s own `spacing`/`margin`
+    parameters changed from `int = DEFAULT_SPACING/DEFAULT_MARGIN` to
+    `int | None = None`, resolved via the new helpers only when left
+    `None` — explicit values passed by a caller (like
+    `stack_below_existing`'s internal shim, confirmed by reading it
+    that it always passes concrete ints from its own signature
+    defaults) still override, unaffected by any of this. The payoff:
+    desktop's own `design_canvas.py::apply_layout_to()` and the
+    browser's own Unit 1 `set_layout_mode()` **both** started
+    respecting per-container overrides with **zero changes to either
+    call site** — they already call `apply_layout()` without passing
+    explicit `spacing`/`margin`, so the new fallback-to-container-fields
+    behavior activates automatically.
+
+    **Codegen** (`pybeans/codegen/python_generator.py`): confirmed two
+    independent call sites both hardcoded the bare `DEFAULT_MARGIN`/
+    `DEFAULT_SPACING` constants directly into generated source text at
+    codegen time (not a runtime import in the generated file) —
+    `_emit_layout_setup`'s `setContentsMargins`/`setSpacing` emission,
+    and, separately, `_emit_children`'s grid column-count math. Both
+    needed the same per-node resolution via the new helpers, or the
+    grid's emitted `addWidget(row, col)` placement would have silently
+    drifted out of sync with its own emitted `setSpacing()`/
+    `setContentsMargins()` values for the same container.
+    `_emit_layout_setup`'s signature changed from taking a bare `mode:
+    str` to the whole `node: WidgetNode`, so it can resolve the node's
+    own fields directly; both call sites (`_emit_subtree`'s per-
+    container call and `generate_ui_module`'s root-level call) updated
+    to pass the real node through. A **pre-existing** test,
+    `GridColumnFormulaParity` (confirmed by reading it — asserts the
+    codegen's emitted grid row/col placement matches
+    `layout_engine.py`'s own column-count formula for the *default*
+    spacing/margin case), still passed unchanged after this refactor —
+    real confirmation the resolution logic stayed consistent between
+    the two languages' worth of call sites, not just an assumption.
+
+    **Server**: `ProjectSession.set_layout_spacing()`/
+    `set_layout_margin()` (`pybeans/server/session.py`) mirror
+    `set_layout_mode`'s exact shape — find node, validate
+    `is_container`, mutate the field, re-run `apply_layout(node)` only
+    if a `layout_mode` is already active (so changing spacing while a
+    layout is live visibly rearranges children right away, matching
+    `set_layout_mode`'s own "one-shot apply on set" semantics — a
+    no-op rearrange, value stored only, when no layout mode is active
+    yet, since there's nothing to rearrange). Two new single-field
+    routes, `PATCH /widgets/{id}/layout-spacing` / `.../layout-margin`
+    — deliberately two, not one combined endpoint, matching this
+    codebase's own established one-field-per-setter convention
+    (`set_locked`/`set_visible`/Unit 1's `set_layout_mode`, never a
+    combined multi-field body anywhere in `routes/widgets.py`).
+
+    **Frontend**: new "Spacing"/"Margin" numeric fields in
+    `PropertyInspector.tsx`, rendered directly after the Layout Mode
+    select, gated on `node.layout_mode !== null` (unlike the mode
+    selector itself, shown for any container regardless of whether a
+    mode is active — spacing/margin are meaningless without one).
+    Committed onBlur, matching `GeometryFields`' own convention; an
+    empty input commits `null` (revert to the module default), and the
+    placeholder text shows what that default actually is (`8
+    (default)`/`12 (default)`) so an unset field communicates
+    "inherits this" rather than looking blank/broken. New
+    `frontend/src/lib/layout.ts` constants
+    (`DEFAULT_LAYOUT_SPACING`/`DEFAULT_LAYOUT_MARGIN = 8/12`) mirror
+    `layout_engine.py`'s own module constants for that placeholder
+    text, same "duplicate a small stable constant across the language
+    boundary" convention `GRID_SIZE`/`MIN_WIDGET_SIZE`/`LAYOUT_MODES`
+    already established. **UI stays browser-only** — desktop's own
+    layout combo box is untouched, matching Unit 1's own explicit scope
+    boundary ("this unit only closes the browser's gap").
+
+    **A real, pre-existing test-coverage gap found and filled along
+    the way**: grepping the whole `tests/` tree turned up *zero* direct
+    pure-Python tests for `apply_layout()` itself before this unit —
+    only `test_layout_engine_stacking.py` for the separate
+    `stack_below_existing()`, plus indirect coverage via
+    `test_server_api.py`. New `tests/test_layout_engine.py` fills this
+    for the first time: one case per mode's default arrangement
+    (vertical/horizontal/grid/form), the `None`-mode no-op and
+    unsupported-mode-raises paths, `resolve_spacing`/`resolve_margin`'s
+    fallback behavior (including a dedicated test that `0` is treated
+    as a real, explicitly-set value and not accidentally coerced to the
+    default via a naive truthiness check — the kind of `or
+    DEFAULT_SPACING` bug a less careful implementation could have had),
+    and this unit's own custom-spacing/margin arrangement behavior.
+
+    **Testing overall**: 18 new Python tests (468 total) — 12 in the
+    new `test_layout_engine.py`, 2 in `test_python_generator.py`
+    (custom spacing/margin reach generated source; a container without
+    a custom value still emits the untouched defaults — a regression
+    guard, not just the new-behavior case), 4 in `test_server_api.py`
+    (spacing change on an active layout rearranges immediately with a
+    real x/y comparison; margin change with no active layout mode only
+    stores the value; a non-container target is rejected; both persist
+    through save/close/reopen). 5 new frontend tests (186 total,
+    `PropertyInspector.test.tsx`) — fields absent with no active layout
+    mode, rendering/reflecting current values once one is active, the
+    default-value placeholder (not a value) when unset, committing on
+    blur, and clearing a field committing `null`. All new tests in both
+    languages passed on the first real run after implementation.
+
+    Beyond the automated suites, two manual checks matching this
+    project's "don't just trust compile()/the response JSON" habit for
+    codegen and server changes: (1) actually instantiated generated
+    code under a real Qt platform (`QApplication` + `exec()`-ing the
+    generated `Ui_MainWindow` class, not just asserting on source text)
+    and read back the **real** `QVBoxLayout.spacing()`/
+    `.contentsMargins()` — confirmed `25`/`(35,35,35,35)` for a
+    `layout_spacing=25, layout_margin=35` container, matching exactly.
+    (2) A real end-to-end check against a live `uvicorn` process (Unit
+    1's own established convention) — set spacing to 40 via a real
+    HTTP `PATCH`, confirmed the actual gap between two real sibling
+    children's `y` values was exactly 40, then set margin to 60, saved,
+    closed, reopened, and confirmed both the stored `layout_spacing`/
+    `layout_margin` values and the first child's `x` (60, matching the
+    new margin) survived the round trip. Run against an isolated
+    `AppDatabase` in a tempdir, never the real per-user one, deleted
+    afterward.
+
 ## Design decisions worth knowing (not obvious from code alone)
 
 - **Project file format is plain JSON**, not pickle/binary — SRS 2.5

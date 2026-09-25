@@ -153,6 +153,34 @@ class RootWithLayoutMode(unittest.TestCase):
         self.assertNotIn("self.first.setGeometry", result.source)
 
 
+class LayoutSpacingAndMargin(unittest.TestCase):
+    """Phase 13 Unit 2: a container's own layout_spacing/layout_margin
+    (not just the bare module defaults) reach the generated source."""
+
+    def test_custom_spacing_and_margin_are_emitted(self) -> None:
+        doc = DesignDocument(form_width=400, form_height=300)
+        doc.root.layout_mode = "vertical"
+        doc.root.layout_spacing = 20
+        doc.root.layout_margin = 30
+        add(doc, "QLabel", 0, 0, 100, 24, object_name="first", overrides={"text": "First"})
+
+        result = generate_ui_module(doc)
+        compile(result.source, "<generated>", "exec")
+        self.assertIn("self.root_layout.setContentsMargins(30, 30, 30, 30)", result.source)
+        self.assertIn("self.root_layout.setSpacing(20)", result.source)
+
+    def test_a_container_without_a_custom_value_still_emits_the_module_defaults(self) -> None:
+        # Regression guard: confirms the fallback-to-default path (not
+        # just the override path) still works after this round's change.
+        doc = DesignDocument(form_width=400, form_height=300)
+        doc.root.layout_mode = "vertical"
+        add(doc, "QLabel", 0, 0, 100, 24, object_name="first", overrides={"text": "First"})
+
+        result = generate_ui_module(doc)
+        self.assertIn("self.root_layout.setContentsMargins(12, 12, 12, 12)", result.source)
+        self.assertIn("self.root_layout.setSpacing(8)", result.source)
+
+
 class SnakeCaseConversion(unittest.TestCase):
     def test_simple(self) -> None:
         self.assertEqual(to_snake_case("MainWindow"), "main_window")

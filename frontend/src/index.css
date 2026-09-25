@@ -1,0 +1,934 @@
+/* Phase 9 browser design canvas.
+
+   Theme tokens: light values live on bare :root; dark overrides live
+   under :root[data-theme='dark'] (toggled by ThemeToggle.tsx, which
+   persists the choice to localStorage). Every color in this file goes
+   through one of these custom properties -- no component should ever
+   hardcode a color directly, so a future third theme (or a "follow OS"
+   mode) only ever needs new token values, never a rule-by-rule rewrite. */
+
+:root {
+  color-scheme: light;
+  font-family: 'Segoe UI', -apple-system, sans-serif;
+
+  --bg-app: #f5f6f8;
+  --bg-panel: #ffffff;
+  --bg-header: #12233a;
+  --bg-canvas-area: #eef0f3;
+  --bg-surface: #ffffff;
+  --bg-input: #ffffff;
+  --bg-hover: #f0f2f5;
+  --bg-node: rgba(75, 139, 190, 0.08);
+  --bg-node-selected: rgba(75, 139, 190, 0.18);
+
+  --text-primary: #1a1a1a;
+  --text-secondary: #5a6472;
+  --text-muted: #8a93a0;
+  --text-on-accent: #ffffff;
+  --text-on-header: #ffffff;
+  --text-on-header-muted: #cddcec;
+
+  --border: #d8dce1;
+  --border-strong: #c9ced6;
+
+  /* Python's own brand blue -- same accent used throughout the desktop
+     app (ide_theme.py/canvas_theme.py/design/theme.py); one consistent
+     accent across both editing surfaces, light or dark. */
+  --accent: #4b8bbe;
+  --accent-hover: #5b9bd1;
+  --accent-pressed: #306998;
+
+  --danger: #b00020;
+  /* Matches canvas_theme.py's light-mode GUIDE_COLOR. */
+  --guide: #ff4d4f;
+  --shadow: rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-app: #1b1f24;
+  --bg-panel: #22262c;
+  --bg-header: #0d1a2b;
+  --bg-canvas-area: #15181c;
+  --bg-surface: #22262c;
+  --bg-input: #2b3038;
+  --bg-hover: #2d333b;
+  --bg-node: rgba(75, 139, 190, 0.18);
+  --bg-node-selected: rgba(75, 139, 190, 0.3);
+
+  --text-primary: #e6e8eb;
+  --text-secondary: #a7b0ba;
+  --text-muted: #7c8794;
+  --text-on-accent: #ffffff;
+  --text-on-header: #ffffff;
+  --text-on-header-muted: #9fb4c4;
+
+  --border: #3a4149;
+  --border-strong: #454d56;
+
+  --accent: #4b8bbe;
+  --accent-hover: #5b9bd1;
+  --accent-pressed: #6fa8d8;
+
+  --danger: #ff5470;
+  /* Matches canvas_theme.py's dark-mode GUIDE_COLOR. */
+  --guide: #ff6b6b;
+  --shadow: rgba(0, 0, 0, 0.4);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+
+.app-loading {
+  padding: 40px;
+  font-size: 16px;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 16px;
+  background: var(--bg-header);
+  color: var(--text-on-header);
+}
+
+.app-header h1 {
+  font-size: 15px;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.page-bar {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+}
+
+.page-tab {
+  background: transparent;
+  color: var(--text-on-header-muted);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.page-tab-active {
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border-color: var(--accent);
+}
+
+/* No explicit color -- inherits from its container (app-header sets
+   --text-on-header on dark navy; new-project-gate falls back to the
+   page's normal --text-primary on a light panel), so this one class
+   reads correctly in both places it's used. */
+.theme-toggle {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.theme-toggle:hover {
+  background: var(--bg-hover);
+}
+
+.app-header .theme-toggle:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.error-banner {
+  background: var(--danger);
+  color: #ffffff;
+  padding: 6px 16px;
+  font-size: 13px;
+}
+
+.app-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 220px 1fr 280px;
+  overflow: hidden;
+}
+
+.panel {
+  overflow: auto;
+  padding: 10px;
+  border-right: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.panel h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  margin: 0 0 8px;
+}
+
+.toolbox h3 {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 10px 0 4px;
+}
+
+.toolbox ul,
+.object-hierarchy ul {
+  list-style: none;
+  margin: 0;
+  padding-left: 12px;
+}
+
+.toolbox > ul {
+  padding-left: 0;
+}
+
+.toolbox button {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  margin-bottom: 2px;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.toolbox button:hover {
+  background: var(--bg-node-selected);
+}
+
+.canvas {
+  background: var(--bg-canvas-area);
+  border-right: 1px solid var(--border);
+  padding: 24px;
+}
+
+/* Phase 10 Round 3a: overrides the bare .panel rule above for the
+   canvas panel only (higher specificity via the two-class selector) --
+   Toolbox/side-panels keep .panel's plain overflow:auto untouched.
+   Manual transform-based panning and native scroll would fight each
+   other on the same element, hence overflow:hidden here. */
+.panel.canvas {
+  overflow: hidden;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.canvas-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex: 1;
+}
+
+.zoom-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+}
+
+.zoom-controls button {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.zoom-controls button:hover {
+  background: var(--bg-hover);
+}
+
+.zoom-controls-readout {
+  min-width: 44px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* Phase 10 Round 3b: wraps ZoomControls' sibling .canvas-viewport in a
+   ruler layout -- a corner spacer, the two Ruler subcomponents, and
+   .canvas-viewport itself all placed via CSS grid. */
+.canvas-ruler-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  grid-template-rows: 20px 1fr;
+  overflow: hidden;
+  background: var(--bg-canvas-area);
+}
+
+.canvas-ruler-corner {
+  grid-column: 1;
+  grid-row: 1;
+  background: var(--bg-panel);
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.canvas-ruler {
+  position: relative;
+  overflow: hidden;
+  background: var(--bg-panel);
+  font-size: 9px;
+  color: var(--text-secondary);
+}
+
+.canvas-ruler-horizontal {
+  grid-column: 2;
+  grid-row: 1;
+  border-bottom: 1px solid var(--border);
+}
+
+.canvas-ruler-vertical {
+  grid-column: 1;
+  grid-row: 2;
+  border-right: 1px solid var(--border);
+}
+
+.canvas-ruler-tick {
+  position: absolute;
+}
+
+.canvas-ruler-horizontal .canvas-ruler-tick {
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--border-strong);
+}
+
+.canvas-ruler-vertical .canvas-ruler-tick {
+  left: 0;
+  right: 0;
+  border-top: 1px solid var(--border-strong);
+}
+
+.canvas-ruler-tick-label {
+  position: absolute;
+  left: 2px;
+  top: 1px;
+  white-space: nowrap;
+}
+
+.canvas-ruler-marker {
+  position: absolute;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.canvas-ruler-horizontal .canvas-ruler-marker {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+}
+
+.canvas-ruler-vertical .canvas-ruler-marker {
+  left: 0;
+  right: 0;
+  height: 1px;
+}
+
+/* .canvas-viewport now sits inside .canvas-ruler-grid's bottom-right
+   cell -- targeted rather than editing the base rule below, since its
+   flex-only properties (flex: 1) are harmless no-ops outside a flex
+   context. */
+.canvas-ruler-grid > .canvas-viewport {
+  grid-column: 2;
+  grid-row: 2;
+}
+
+.canvas-viewport {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  background: var(--bg-canvas-area);
+}
+
+/* !important is deliberate, not sloppy -- these tie in specificity
+   against .canvas-node-locked's own selector, and a temporary
+   interaction-mode override shouldn't depend on source order. */
+.canvas-viewport-grab,
+.canvas-viewport-grab .canvas-node {
+  cursor: grab !important;
+}
+
+.canvas-viewport-grabbing,
+.canvas-viewport-grabbing .canvas-node {
+  cursor: grabbing !important;
+}
+
+/* The pannable "void" surrounding the form -- fills the whole
+   viewport (not just the form's bounds), giving the infinite canvas
+   its visual anchor. backgroundSize/backgroundPosition are computed
+   from zoom/pan in JS using the same GRID_SIZE already used for
+   snap-to-grid, so lines are drawn once in document space and appear
+   denser/sparser as zoom changes, matching the desktop canvas's own
+   (non-adaptive) grid rendering. */
+.canvas-grid-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: linear-gradient(to right, var(--border) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border) 1px, transparent 1px);
+}
+
+.canvas-surface {
+  position: absolute;
+  top: 0;
+  left: 0;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 1px 4px var(--shadow);
+}
+
+.canvas-node {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-node);
+  color: var(--text-primary);
+  overflow: hidden;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.canvas-node-selected {
+  border: 2px solid var(--accent);
+  background: var(--bg-node-selected);
+}
+
+.canvas-node-locked {
+  cursor: default;
+}
+
+.canvas-node-locked:not(.canvas-node-selected) {
+  border-style: dashed;
+}
+
+.canvas-node-label {
+  display: block;
+  padding: 2px 4px;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Nested widgets are separate <Rnd> instances positioned absolute
+   relative to their nearest positioned ancestor -- this is that
+   ancestor for any widget's own children. */
+.canvas-node-hit-area {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.alignment-guide {
+  background: var(--guide);
+  pointer-events: none;
+  z-index: 10;
+}
+
+.marquee-select {
+  border: 1px solid var(--accent);
+  background: rgba(75, 139, 190, 0.12);
+  pointer-events: none;
+  z-index: 10;
+}
+
+/* Phase 10 Round 3b: live drag/resize measurement readout. z-index one
+   above .alignment-guide/.marquee-select's 10, since a guide can be
+   visible at the same time as this. */
+.measurement-overlay {
+  background: var(--bg-header);
+  color: var(--text-on-header);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 11;
+}
+
+.side-panels {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.side-panels .panel {
+  flex: 1;
+  border-right: none;
+  border-bottom: 1px solid var(--border);
+}
+
+.object-hierarchy button {
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  padding: 3px 4px;
+  cursor: pointer;
+  text-align: left;
+  border-radius: 3px;
+}
+
+.object-hierarchy button:hover {
+  background: var(--bg-hover);
+}
+
+.hierarchy-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* Phase 11: targets the name button by class, not :first-child --
+   the collapse toggle (or its spacer, for a leaf node) now usually
+   comes first in the row instead. */
+.hierarchy-node-name {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hierarchy-collapse-toggle,
+.hierarchy-collapse-spacer {
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
+}
+
+.hierarchy-collapse-toggle {
+  padding: 2px 0;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.hierarchy-icon-button {
+  flex-shrink: 0;
+  width: auto;
+  padding: 2px 4px;
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+.hierarchy-icon-button:hover {
+  opacity: 1;
+}
+
+.hierarchy-node-selected {
+  background: var(--accent) !important;
+  color: var(--text-on-accent);
+}
+
+.hierarchy-node-type {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.hierarchy-node-selected .hierarchy-node-type {
+  color: var(--text-on-header-muted);
+}
+
+/* Phase 11: drag-to-reparent drop-target feedback -- shared by both a
+   HierarchyNode row and the root pseudo-row below. */
+.hierarchy-row-drag-over {
+  outline: 1px dashed var(--accent);
+  background: var(--bg-node-selected);
+}
+
+.hierarchy-root-row {
+  padding: 3px 4px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.hierarchy-breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.hierarchy-breadcrumb-segment {
+  background: transparent;
+  border: none;
+  padding: 1px 2px;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.hierarchy-breadcrumb-segment:hover {
+  color: var(--accent-hover);
+}
+
+.hierarchy-breadcrumb-current {
+  color: var(--text-secondary);
+}
+
+.hierarchy-breadcrumb-separator {
+  color: var(--text-muted);
+  margin: 0 1px;
+}
+
+.property-inspector .field {
+  display: block;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 10px;
+  text-transform: capitalize;
+}
+
+.property-inspector .field input[type='text'],
+.property-inspector .field input[type='number'],
+.property-inspector .field select,
+.property-inspector .field textarea {
+  display: block;
+  width: 100%;
+  margin-top: 3px;
+  padding: 5px 7px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+/* Phase 12: collapsible property sections (Layout/Appearance/
+   Typography/Behavior), reusing the same chevron-toggle visual
+   language Phase 11 established for ObjectHierarchy's own
+   collapse/expand rows. */
+.property-section {
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 8px;
+}
+
+.property-section-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 4px 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.property-section-header:hover {
+  background: var(--bg-hover);
+}
+
+.property-section-toggle {
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.property-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+}
+
+.property-section-body {
+  padding: 6px 0 0 18px;
+}
+
+.property-section-responsive {
+  opacity: 0.6;
+}
+
+.property-section-responsive .property-section-header {
+  cursor: default;
+}
+
+.property-section-responsive .property-section-header:hover {
+  background: transparent;
+}
+
+.property-section-note {
+  margin: 0 0 0 18px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.empty-hint {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-style: italic;
+}
+
+.new-project-gate {
+  max-width: 420px;
+  margin: 80px auto;
+  padding: 24px;
+  background: var(--bg-panel);
+  border-radius: 8px;
+  box-shadow: 0 2px 10px var(--shadow);
+}
+
+.new-project-gate-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.new-project-gate form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.new-project-gate label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.new-project-gate input {
+  padding: 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-size: 14px;
+}
+
+.new-project-gate button[type='submit'] {
+  padding: 10px;
+  background: var(--accent);
+  color: var(--text-on-accent);
+  border: none;
+  border-radius: 4px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.new-project-gate > button {
+  margin-top: 12px;
+  padding: 8px;
+  background: transparent;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.recent-projects {
+  margin-bottom: 16px;
+}
+
+.recent-projects h2 {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-secondary);
+  margin: 0 0 6px;
+}
+
+.recent-projects ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recent-projects button {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 8px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.recent-projects button:hover {
+  background: var(--bg-node-selected);
+}
+
+.recent-project-name {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.recent-project-path {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.directory-field {
+  display: flex;
+  gap: 6px;
+}
+
+.directory-field input {
+  flex: 1;
+}
+
+.field-error {
+  display: block;
+  color: var(--danger);
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.4);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.modal {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-radius: 8px;
+  box-shadow: 0 4px 20px var(--shadow);
+  padding: 20px;
+  width: 480px;
+  max-width: 90vw;
+}
+
+.directory-picker h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+
+.directory-picker-path {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border-radius: 4px;
+  padding: 5px 8px;
+  margin-bottom: 8px;
+  word-break: break-all;
+}
+
+.directory-picker-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.directory-picker-list button {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  background: transparent;
+  color: var(--text-primary);
+  border: none;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.directory-picker-list li:last-child button {
+  border-bottom: none;
+}
+
+.directory-picker-list button:hover {
+  background: var(--bg-hover);
+}
+
+.directory-picker-project {
+  font-weight: 600;
+}
+
+.directory-picker-manual {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.directory-picker-manual label {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.directory-picker-manual input {
+  padding: 6px 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+.directory-picker-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.canvas-node-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
