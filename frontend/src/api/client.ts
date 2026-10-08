@@ -11,6 +11,7 @@ import type {
   PagesState,
   ProjectSummary,
   RecentProject,
+  SizeLimitsPayload,
   UndoState,
   WidgetNode,
   WidgetTypeSpec,
@@ -134,6 +135,13 @@ export const api = {
     request<WidgetNode>(`/widgets/${nodeId}/layout-spacing`, { method: 'PATCH', body: JSON.stringify({ spacing }) }),
   setLayoutMargin: (nodeId: string, margin: number | null) =>
     request<WidgetNode>(`/widgets/${nodeId}/layout-margin`, { method: 'PATCH', body: JSON.stringify({ margin }) }),
+  setLayoutAlign: (nodeId: string, align: string | null) =>
+    request<WidgetNode>(`/widgets/${nodeId}/layout-align`, { method: 'PATCH', body: JSON.stringify({ align }) }),
+  setLayoutJustify: (nodeId: string, justify: string | null) =>
+    request<WidgetNode>(`/widgets/${nodeId}/layout-justify`, { method: 'PATCH', body: JSON.stringify({ justify }) }),
+  // Phase 13 Unit 4: all four limits in one request (full replace) -- min <= max is a cross-field rule.
+  setSizeLimits: (nodeId: string, limits: SizeLimitsPayload) =>
+    request<WidgetNode>(`/widgets/${nodeId}/size-limits`, { method: 'PATCH', body: JSON.stringify(limits) }),
 
   // -- widgets: multi-select copy/cut/paste/duplicate/delete/group (Phase 10 Round 2) --
   copyWidgets: (nodeIds: string[]) => request<{ ok: true }>('/widgets/copy', { method: 'POST', body: JSON.stringify(nodeIds) }),

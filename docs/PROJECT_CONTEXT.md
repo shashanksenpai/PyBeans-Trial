@@ -2399,7 +2399,7 @@ before the fix, `"5"` after).
     Responsive placeholder's muted styling reads as clearly
     non-interactive rather than just "not filled in yet."
 
-13. 🚧 **Phase 13 — Auto-Layout Engine** (Units 1-2, 2026-09-17): the next
+13. 🚧 **Phase 13 — Auto-Layout Engine** (Units 1-4; Units 1-2 2026-09-17, Unit 3 verified/documented and Unit 4 built 2026-10-08): the next
     named phase after Phase 12, explicitly flagged on `docs/ROADMAP.md`
     as large ("will likely need its own sub-units when scoped for
     real"). This entry covers Unit 1 only — the smallest coherent,
@@ -2633,6 +2633,256 @@ before the fix, `"5"` after).
     new margin) survived the round trip. Run against an isolated
     `AppDatabase` in a tempdir, never the real per-user one, deleted
     afterward.
+
+    **Unit 3 — flexbox-style alignment and distribution** (code written
+    in an earlier session; this entry records it after re-verifying the
+    whole thing from scratch on 2026-10-08, because the docs had stopped
+    at Unit 2 while the working tree held a finished, uncommitted Unit
+    3). Two new optional `WidgetNode` fields, `layout_align` (cross axis:
+    `stretch` | `start` | `center` | `end`) and `layout_justify` (main
+    axis: `start` | `center` | `end` | `space_between`), where `None`
+    means the default (stretch / start) — exactly what the engine did
+    before this unit, so every existing project's geometry is
+    unchanged (a `DefaultsAreUnchangedByUnit3` test pins the old
+    arrangement numerically). Only `vertical`/`horizontal` honor them
+    (`ALIGNABLE_MODES`); grid/form have no single main/cross axis, so
+    they store the value but ignore it, and `apply_layout()` does not
+    validate values it will not use.
+
+    **Engine**: `_apply_vertical`/`_apply_horizontal` were near-identical
+    mirrors, so they were folded into one `_apply_linear(vertical=...)`
+    rather than implementing alignment twice. The container grows first
+    if its content cannot fit (the pre-Unit-3 formula), so justification
+    only ever distributes non-negative free space and an overflowing
+    container behaves as `start` whatever the justify value. `stretch`
+    keeps the old grow-only fill (never shrinks a wider child); the
+    other three leave the child's size alone and only choose where it
+    sits, clamped so a child wider than the container hugs the margin
+    instead of going negative. `space_between` gives each child its
+    cumulative share of the free space, which keeps the last child
+    exactly flush; a lone child falls back to `start`, as in CSS.
+    `resolve_align()`/`resolve_justify()` are shared by `apply_layout()`
+    and codegen — the same "one resolution helper, two consumers" shape
+    as Unit 2's `resolve_spacing()`/`resolve_margin()`.
+    `stack_below_existing()` (FR-013's AI placement) deliberately never
+    picks up a container's own alignment fields.
+
+    **Codegen** (`_emit_linear_placement()`): Qt's box layouts have no
+    space-between mode, so justify is expressed with `addStretch(1)`
+    calls (leading for center/end, between children for space_between,
+    trailing for start/center). Cross-axis align emits a
+    `Qt.AlignmentFlag` *and* `setFixedWidth`/`setFixedHeight` on the
+    child, because an aligned child is otherwise sized by Qt's size hint
+    rather than the width/height the designer set — which would break
+    WYSIWYG for exactly the children the user chose to align. An unknown
+    stored value (hand-edited or corrupt file) degrades to the default
+    instead of crashing codegen. **Behavior change for existing
+    projects**: a trailing `addStretch(1)` is now emitted even for the
+    default `start` justify. This was found by probing a real
+    `QVBoxLayout`: with no stretch, Qt spreads non-expanding children
+    across the spare room instead of packing them at the top the way the
+    canvas shows them, so the old default output already disagreed with
+    the canvas for any container taller than its content. A regenerated
+    `ui/ui_*.py` therefore now packs children like the canvas does;
+    `logic/*.py` is write-once and untouched.
+
+    **Server and UI**: `ProjectSession.set_layout_align()`/
+    `set_layout_justify()` share `_set_layout_alignment()`, which gates
+    on `is_container`, validates *before* mutating (a rejected value
+    changes nothing — asserted by a test), stores, re-applies the layout
+    only if an alignable mode is active, and commits one undo snapshot.
+    Two single-field endpoints (`PATCH /widgets/{id}/layout-align`,
+    `.../layout-justify`), matching the one-field-per-setter convention.
+    `PropertyInspector.tsx`'s `LayoutAlignmentFields` renders "Align" and
+    "Distribute" selects for vertical/horizontal containers only. The
+    stored values are axis-relative (`start`/`end`), but a designer picks
+    a direction, so `lib/layout.ts::alignmentLabels()` labels them
+    Top/Bottom for a vertical stack and Left/Right for a horizontal one.
+    Picking the default option sends `null`, not the literal default, so
+    an untouched container stays byte-identical in the project file.
+    `lib/layout.ts` mirrors the Python value lists (same
+    duplicate-a-small-stable-constant convention as Units 1-2). UI is
+    browser-only, as in Units 1-2.
+
+    **Verification beyond the usual suites**:
+    `tests/test_layout_alignment_qt.py` execs the generated `Ui_<Name>`
+    under `QT_QPA_PLATFORM=offscreen`, shows the form so the real layout
+    activates, and reads each child's real geometry back — the
+    convention for codegen changes. It is explicit about what can be
+    compared exactly: on the *cross* axis the generated code pins the
+    child's size, so a root container's real x/width (or y/height)
+    matches the engine pixel for pixel; on the *main* axis codegen never
+    sets geometry for laid-out children, so Qt sizes them by size hint (a
+    themed button is 25px tall, not the designed 30) and exact offsets
+    legitimately differ — there the test asserts the meaningful claim
+    ("flush to the margin", "equal gaps", "centered") for both the engine
+    and real Qt. Nested checks allow 1px of slack for a themed `QFrame`'s
+    1px QSS border, a pre-existing offset that also shows up with plain
+    stretch. Geometry only, since the offscreen platform has no fonts.
+    The Python suite went 468 → 521 and the frontend 186 → 200, all
+    passing, `tsc -b` clean. On 2026-10-08 a live `uvicorn` process on an
+    isolated `AppDatabase` also confirmed, over real HTTP: default
+    stretch geometry, `space_between` flush to both margins with equal
+    gaps, `end` flush to the bottom margin, a bad align/justify value
+    and a non-container target both returning 400 without mutating
+    anything, grid mode storing but ignoring the fields, `null` reverting
+    to the default, one undo/redo step per change, and both fields
+    persisting in the saved `project.pybeans.json`. (One assertion in
+    that check — "align=center" — was weak, since the children were
+    already stretched to full width and so nothing visibly moved; the
+    centering itself is covered by the engine tests and the Qt parity
+    test, not by that script.)
+
+    **One pinned known gap, not introduced by this unit**: in a
+    *horizontal* container the engine's default `stretch` fills the full
+    container height, but real Qt only does that for widgets whose
+    vertical size policy can grow; `QPushButton`'s is Fixed, so the
+    generated app keeps its ~25px size-hint height and sits vertically
+    centered. Vertical containers are unaffected (buttons expand
+    horizontally). The parity test surfaced it, and it is recorded as an
+    `expectedFailure` in `KnownGaps` — fixing it flips that test to an
+    "unexpected success", which forces this note to be updated. Fixing it
+    means emitting a size policy for default-stretch output, which
+    changes existing apps' generated code, so it was left as a deliberate
+    follow-up rather than folded in here.
+
+    (Min/max width-height came next, as Unit 4 below.)
+
+    **Unit 4 — per-widget min/max width-height (2026-10-08)**. Planned
+    first (plan mode, then approved), because it touches the data model,
+    the engine, codegen, the server and the canvas, and has a genuine
+    design question: which of these can the *generated app* honor?
+    Min/max can — Qt layouts and `setGeometry()` both respect
+    `setMinimum*/setMaximum*` natively — so the generated code gets real
+    limits. (Aspect ratio cannot: Qt has no widget-level aspect
+    property, which is why it is a separate, editor-time-only Unit 5 and
+    was deliberately not built here.)
+
+    **Data model and the shared helper**: four optional `WidgetNode`
+    fields, `None` = no limit, valid for any widget type (not just
+    containers). `pybeans/design/size_limits.py` is the one definition of
+    "this widget's limits" — `resolve_limits()` (sanitizing, for values
+    already on disk), `validate_limits()` (strict, for new values from the
+    API), `clamp_dimension()`/`clamp_size()`. Two deliberate asymmetries:
+    values read from a file are *forgiven* (non-positive, NaN, bool or
+    string degrade to "no limit"; a min > max pair resolves with the
+    minimum winning, i.e. the max is raised to meet it) because the
+    callers sit deep in resize/layout/codegen paths that must never crash
+    on a hand-edited file, while values arriving from the API are
+    *rejected*. `clamp_dimension()` returns an unconstrained value
+    untouched (same object and type) so a widget without limits keeps
+    byte-identical geometry. It must not import `model.py` at runtime,
+    because `model.py` imports it for `resize_widget()` — the `WidgetNode`
+    import is `TYPE_CHECKING`-only and every function is duck-typed.
+
+    **Consumers**: `DesignDocument.resize_widget()` clamps after the
+    existing 8px backstop floor, and the limits win over that floor (a max
+    of 5 is honored, not silently ignored). `layout_engine.apply_layout()`
+    clamps every visible child to its limits *before* measuring anything,
+    so the main-axis content math, the grid cell size and the container's
+    grow-to-fit all see the sizes the generated Qt layout will actually
+    use; `stretch` growth is capped at the child's max (the child keeps
+    the position stretch chose — the margin — which is where Qt puts a
+    size-capped widget with no alignment flag) and the form-mode label
+    column/stretched field widths are bounded too. Codegen's
+    `_size_limit_statements()` emits `setMinimumWidth/Height` and
+    `setMaximumWidth/Height` only for fields that are set, right after the
+    widget's own properties — so it comes *before* Unit 3's per-child
+    `setFixedWidth/Height` pin, which therefore wins for an
+    explicitly-aligned child (such a child is fixed at its design size,
+    which the model already keeps inside its limits).
+
+    **Server**: one endpoint, `PATCH /widgets/{id}/size-limits`, body =
+    all four nullable fields, a full replace (a missing key is `null`, not
+    "leave unchanged"). This is a *deliberate deviation* from this
+    codebase's one-field-per-setter convention (`set_locked`,
+    `set_layout_*`): min <= max is a cross-field rule, so only a single
+    atomic request can validate the pair before anything is mutated. A
+    rejected request changes nothing (asserted by a test).
+    `ProjectSession.set_size_limits()`: validate → store → re-clamp the
+    widget's own current size → re-apply the *parent's* layout if the
+    parent has a mode (this widget's size just changed, so its siblings'
+    positions may need to move) → one undo snapshot. Unknown widget → 404.
+
+    **Frontend**: `lib/sizeLimits.ts` mirrors the Python helper
+    behaviorally (same sanitizing, same min-wins resolution) so the canvas
+    stops a drag exactly where the server would clamp it; the server stays
+    authoritative. `resizeBounds()` hands react-rnd
+    `minWidth/minHeight/maxWidth/maxHeight` and never gives it a min
+    greater than its max (a max below the 16px canvas floor wins, matching
+    the server). `Canvas.tsx` re-clamps in `onResizeStop` *after* the grid
+    snap — snapping 95 → 100 could otherwise exceed a max of 95 — and the
+    limits are not Alt-bypassable (Alt bypasses snapping, not limits).
+    `PropertyInspector.tsx` gains `SizeLimitFields`: four numeric inputs
+    ("Min Width" etc., placeholder "none"), committed on blur, where blank
+    commits `null`; each commit sends all four stored values with just the
+    edited one changed. They stay editable while the widget is locked
+    (locked means "prevents canvas drag/resize"; these are properties, not
+    a gesture).
+
+    **A latent bug this exposed**: the Inspector's Width/Height inputs are
+    uncontrolled (`defaultValue`), so they kept displaying a stale number
+    whenever the server changed the size underneath them. Nothing hit that
+    before; setting a max re-clamps the selected widget's own size, so now
+    it would show on the very first use. Fixed by keying those inputs by
+    value. A regression test re-renders with a server-changed size, and
+    was mutation-checked: removing the key makes it fail.
+
+    **Verification**:
+    - Python: `tests/test_size_limits.py` (helper, serialization, model
+      clamp, engine), emission tests in `tests/test_python_generator.py`,
+      server tests in `tests/test_server_api.py`, and
+      `tests/test_size_limits_qt.py`, which execs generated code under real
+      Qt (stretch stops growing at the max; min height/width applied; a
+      free-placed `setGeometry` widget forced past its limits is clamped by
+      real Qt in both directions) with a no-limit control. Mutation checks:
+      with the engine's clamping disabled in memory 8 of 9 engine tests
+      fail (the 9th is the "no limits => unchanged" guard), and with
+      codegen emission disabled 5 of 6 Qt tests fail (the 6th is the
+      control). The suite went 521 → 570. Frontend 200 → 216.
+    - **Real browser — the first time any Phase 13 UI was seen in one.**
+      Using the `browser-automation` skill (headless; a scratch server on
+      an isolated temp `AppDatabase` serving the built `frontend/dist`):
+      Units 1-3's Layout Mode/Spacing/Align/Distribute controls render
+      with direction-aware labels and behave (a vertical space-between
+      stack gave 155/258/361 with equal 73px gaps), and Unit 4 with *real
+      mouse gestures*. Result: on the unconstrained control widget a NW-
+      handle drag grew 336×30 → 380×50; on a `max_width=150` widget the
+      same kind of drag left the width at exactly 150 while the height
+      grew 30 → 70 and x did not slide; on a `min_height=50` widget a
+      drag toward smaller left the height at exactly 50 while the width
+      shrank 336 → 280. Setting a max through the Inspector re-clamped
+      276 → 150 and the Width field followed (the stale-input fix, in a
+      real browser). An invalid min > max returned 400, showed the
+      server's message in the error banner and changed nothing. 0
+      unexpected console errors (the one 400 was that deliberate
+      rejection).
+    - **How the first attempt went wrong, worth remembering**: the
+      first drags used the SE handle, and the "control" drag did not move
+      the control widget at all — it had grabbed the *container's* handle
+      (the child's corner coincides with the container's) and widened the
+      container by 60, which then made a later layout re-apply stretch a
+      child to 336. A result like "it stayed at the max after a drag"
+      would have been meaningless with a failed control. The fix was a
+      self-checking design: a diagonal drag where only one axis is
+      constrained, so the free axis moving proves the gesture worked in
+      the same motion that shows the limit held. Also check
+      `document.elementFromPoint()` at the handle before trusting a
+      synthetic drag.
+    - **Observed but not diagnosed (headless only)**: for small nested
+      widgets the right/bottom resize handles were not hit-testable while
+      the top/left ones were — the same for widgets with no limits, so it
+      predates Unit 4. `.canvas-node { overflow: hidden }` clipping the
+      half of each handle that sticks out is the suspect, unconfirmed. It
+      is recorded in CLAUDE.md's Known gaps with the instruction to check
+      on a real display first; the user reported drag-resize as smooth in
+      Phase 9.
+
+    **Still deferred for Phase 13**: aspect-ratio locking (planned as Unit
+    5: a `lock_aspect_ratio` bool with the ratio taken from the widget's
+    *current* w/h at each edit — matching desktop's Shift-drag lock — and
+    editor-time only, documented as such), live/continuous canvas reflow,
+    and desktop UI for the Unit 1-4 controls.
 
 ## Design decisions worth knowing (not obvious from code alone)
 

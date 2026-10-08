@@ -27,8 +27,20 @@
  */
 import { useState, type ReactElement } from 'react'
 import { api, ApiError } from '../api/client'
-import type { PropertySpec, PropertyKind, WidgetNode, WidgetTypeSpec } from '../api/types'
-import { DEFAULT_LAYOUT_MARGIN, DEFAULT_LAYOUT_SPACING, LAYOUT_MODES, LAYOUT_MODE_LABELS } from '../lib/layout'
+import type { PropertySpec, PropertyKind, SizeLimitsPayload, WidgetNode, WidgetTypeSpec } from '../api/types'
+import {
+  DEFAULT_LAYOUT_ALIGN,
+  DEFAULT_LAYOUT_JUSTIFY,
+  DEFAULT_LAYOUT_MARGIN,
+  DEFAULT_LAYOUT_SPACING,
+  LAYOUT_ALIGN_VALUES,
+  LAYOUT_JUSTIFY_VALUES,
+  LAYOUT_MODES,
+  LAYOUT_MODE_LABELS,
+  alignmentLabels,
+  isAlignableMode,
+  type AlignableLayoutMode,
+} from '../lib/layout'
 import { SECTION_LABELS, sectionOf, type PropertySection } from '../lib/propertySections'
 import { findNode } from '../lib/tree'
 import { useSelection } from '../state/SelectionContext'
@@ -43,6 +55,9 @@ interface PropertyInspectorProps {
   onSetLayoutMode: (nodeId: string, mode: string | null) => void
   onSetLayoutSpacing: (nodeId: string, spacing: number | null) => void
   onSetLayoutMargin: (nodeId: string, margin: number | null) => void
+  onSetLayoutAlign: (nodeId: string, align: string | null) => void
+  onSetLayoutJustify: (nodeId: string, justify: string | null) => void
+  onSetSizeLimits: (nodeId: string, limits: SizeLimitsPayload) => void
 }
 
 export function PropertyInspector({
@@ -55,6 +70,9 @@ export function PropertyInspector({
   onSetLayoutMode,
   onSetLayoutSpacing,
   onSetLayoutMargin,
+  onSetLayoutAlign,
+  onSetLayoutJustify,
+  onSetSizeLimits,
 }: PropertyInspectorProps) {
   const { selectedNodeIds } = useSelection()
 
@@ -99,6 +117,9 @@ export function PropertyInspector({
         onSetLayoutMode={onSetLayoutMode}
         onSetLayoutSpacing={onSetLayoutSpacing}
         onSetLayoutMargin={onSetLayoutMargin}
+        onSetLayoutAlign={onSetLayoutAlign}
+        onSetLayoutJustify={onSetLayoutJustify}
+        onSetSizeLimits={onSetSizeLimits}
       />
     </div>
   )
@@ -114,6 +135,9 @@ function PropertyForm({
   onSetLayoutMode,
   onSetLayoutSpacing,
   onSetLayoutMargin,
+  onSetLayoutAlign,
+  onSetLayoutJustify,
+  onSetSizeLimits,
 }: {
   node: WidgetNode
   spec: WidgetTypeSpec | undefined
@@ -124,6 +148,9 @@ function PropertyForm({
   onSetLayoutMode: (nodeId: string, mode: string | null) => void
   onSetLayoutSpacing: (nodeId: string, spacing: number | null) => void
   onSetLayoutMargin: (nodeId: string, margin: number | null) => void
+  onSetLayoutAlign: (nodeId: string, align: string | null) => void
+  onSetLayoutJustify: (nodeId: string, justify: string | null) => void
+  onSetSizeLimits: (nodeId: string, limits: SizeLimitsPayload) => void
 }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
 
@@ -168,7 +195,16 @@ function PropertyForm({
         {spec?.is_container && node.layout_mode !== null && (
           <LayoutSpacingMarginFields node={node} onSetLayoutSpacing={onSetLayoutSpacing} onSetLayoutMargin={onSetLayoutMargin} />
         )}
+        {spec?.is_container && isAlignableMode(node.layout_mode) && (
+          <LayoutAlignmentFields
+            node={node}
+            mode={node.layout_mode}
+            onSetLayoutAlign={onSetLayoutAlign}
+            onSetLayoutJustify={onSetLayoutJustify}
+          />
+        )}
         <GeometryFields node={node} onMoveWidget={onMoveWidget} onResizeWidget={onResizeWidget} />
+        <SizeLimitFields node={node} onSetSizeLimits={onSetSizeLimits} />
         {propsBySection.layout.map((propSpec) => (
           <PropertyField
             key={propSpec.name}
@@ -313,6 +349,61 @@ function LayoutSpacingMarginFields({
   )
 }
 
+/** Phase 13 Unit 3: cross-axis "Align" and main-axis "Distribute" for
+ * vertical/horizontal containers only (the caller gates on
+ * isAlignableMode -- a grid/form has no single main/cross axis). Option
+ * labels are direction-aware (lib/layout.ts's alignmentLabels): the
+ * stored values are axis-relative start/center/end, but a designer
+ * picks Top/Left/etc. Commits immediately, like LayoutModeField. Picking
+ * the default sends `null` ("unset") rather than an explicit value, so a
+ * container nobody has customized stays byte-identical in the project
+ * file. */
+function LayoutAlignmentFields({
+  node,
+  mode,
+  onSetLayoutAlign,
+  onSetLayoutJustify,
+}: {
+  node: WidgetNode
+  mode: AlignableLayoutMode
+  onSetLayoutAlign: (nodeId: string, align: string | null) => void
+  onSetLayoutJustify: (nodeId: string, justify: string | null) => void
+}) {
+  const labels = alignmentLabels(mode)
+  return (
+    <>
+      <label className="field">
+        Align
+        <select
+          value={node.layout_align ?? DEFAULT_LAYOUT_ALIGN}
+          onChange={(e) => onSetLayoutAlign(node.node_id, e.target.value === DEFAULT_LAYOUT_ALIGN ? null : e.target.value)}
+        >
+          {LAYOUT_ALIGN_VALUES.map((value) => (
+            <option key={value} value={value}>
+              {labels.align[value]}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="field">
+        Distribute
+        <select
+          value={node.layout_justify ?? DEFAULT_LAYOUT_JUSTIFY}
+          onChange={(e) =>
+            onSetLayoutJustify(node.node_id, e.target.value === DEFAULT_LAYOUT_JUSTIFY ? null : e.target.value)
+          }
+        >
+          {LAYOUT_JUSTIFY_VALUES.map((value) => (
+            <option key={value} value={value}>
+              {labels.justify[value]}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
+  )
+}
+
 /** Phase 12: x/y/width/height -- first-class WidgetNode fields, not
  * PropertySpec-driven, previously only editable via canvas drag/resize
  * in the browser (desktop's own "General" group already has these).
@@ -356,9 +447,14 @@ function GeometryFields({
           }}
         />
       </label>
+      {/* Keyed by value: these inputs are uncontrolled (defaultValue), so
+          without a key they would keep showing a stale number when the
+          server changes the size underneath them -- e.g. setting a max
+          width re-clamps this very widget (Phase 13 Unit 4). */}
       <label className="field">
         Width
         <input
+          key={`width-${node.width}`}
           type="number"
           min={16}
           defaultValue={node.width}
@@ -372,6 +468,7 @@ function GeometryFields({
       <label className="field">
         Height
         <input
+          key={`height-${node.height}`}
           type="number"
           min={16}
           defaultValue={node.height}
@@ -382,6 +479,57 @@ function GeometryFields({
           }}
         />
       </label>
+    </>
+  )
+}
+
+/** Phase 13 Unit 4: optional min/max width and height, for ANY widget
+ * type. Blank means "no limit" (commits null; the placeholder says so).
+ * Each commit sends all four stored values with just the edited one
+ * changed -- the endpoint is a full replace because min <= max is a
+ * cross-field rule validated server-side. Committed onBlur like every
+ * other numeric field here, and deliberately NOT disabled while locked:
+ * locked means "prevents canvas drag/resize", and these are properties,
+ * not a gesture. */
+function SizeLimitFields({
+  node,
+  onSetSizeLimits,
+}: {
+  node: WidgetNode
+  onSetSizeLimits: (nodeId: string, limits: SizeLimitsPayload) => void
+}) {
+  const fields: { key: keyof SizeLimitsPayload; label: string }[] = [
+    { key: 'min_width', label: 'Min Width' },
+    { key: 'max_width', label: 'Max Width' },
+    { key: 'min_height', label: 'Min Height' },
+    { key: 'max_height', label: 'Max Height' },
+  ]
+  return (
+    <>
+      {fields.map(({ key, label }) => (
+        <label className="field" key={key}>
+          {label}
+          <input
+            key={`${key}-${node[key]}`}
+            type="number"
+            min={1}
+            defaultValue={node[key] ?? undefined}
+            placeholder="none"
+            onBlur={(e) => {
+              const raw = e.target.value
+              const value = raw === '' ? null : Number(raw)
+              if (value === node[key]) return
+              onSetSizeLimits(node.node_id, {
+                min_width: node.min_width,
+                max_width: node.max_width,
+                min_height: node.min_height,
+                max_height: node.max_height,
+                [key]: value,
+              })
+            }}
+          />
+        </label>
+      ))}
     </>
   )
 }

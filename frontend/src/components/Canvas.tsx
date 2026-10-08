@@ -95,6 +95,7 @@ import { WIDGET_DRAG_MIME_TYPE } from '../lib/dnd'
 import { rectFromPoints, rectsIntersect } from '../lib/geometry'
 import { formatMeasurementLabel, type MeasurementState } from '../lib/measurement'
 import { axisDocumentToScreen, generateRulerTicks } from '../lib/ruler'
+import { clampSize, resizeBounds } from '../lib/sizeLimits'
 import { findNode, findParent } from '../lib/tree'
 import { screenToDocument } from '../lib/viewport'
 import type { WidgetNode } from '../api/types'
@@ -853,6 +854,9 @@ function CanvasNode({
 }) {
   const selected = isSelected(node.node_id)
   const siblingRects = siblings.filter((s) => s.node_id !== node.node_id).map(toRect)
+  // Phase 13 Unit 4: live drag-resize stops at the widget's own min/max
+  // (react-rnd supports maxWidth/maxHeight natively); see lib/sizeLimits.ts.
+  const bounds = resizeBounds(node, MIN_WIDGET_SIZE)
 
   return (
     <Rnd
@@ -860,8 +864,10 @@ function CanvasNode({
       position={{ x: node.x, y: node.y }}
       size={{ width: node.width, height: node.height }}
       scale={zoom}
-      minWidth={MIN_WIDGET_SIZE}
-      minHeight={MIN_WIDGET_SIZE}
+      minWidth={bounds.minWidth}
+      minHeight={bounds.minHeight}
+      maxWidth={bounds.maxWidth}
+      maxHeight={bounds.maxHeight}
       disableDragging={node.locked || spaceHeld}
       enableResizing={!node.locked && !spaceHeld}
       onDragStart={(e) => onSelect(node.node_id, shiftKeyOf(e))}
@@ -912,7 +918,11 @@ function CanvasNode({
         // to snapping, so Alt must not bypass it.
         const width = altKeyOf(event) ? rawWidth : snapToGrid(rawWidth, GRID_SIZE)
         const height = altKeyOf(event) ? rawHeight : snapToGrid(rawHeight, GRID_SIZE)
-        onResizeWidget(node.node_id, Math.max(MIN_WIDGET_SIZE, width), Math.max(MIN_WIDGET_SIZE, height))
+        // Phase 13 Unit 4: the widget's own min/max limits are re-applied
+        // AFTER the grid snap (snapping 95 -> 100 could otherwise exceed a
+        // max of 95), and likewise are not an Alt-bypassable snap rule.
+        const clamped = clampSize(node, Math.max(MIN_WIDGET_SIZE, width), Math.max(MIN_WIDGET_SIZE, height))
+        onResizeWidget(node.node_id, clamped.width, clamped.height)
         if (position.x !== node.x || position.y !== node.y) {
           onMoveWidget(node.node_id, position.x, position.y)
         }

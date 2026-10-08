@@ -6,7 +6,15 @@
  */
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { api, ApiError } from './api/client'
-import type { DesignDocument, MutationResult, PagesState, ProjectSummary, RecentProject, WidgetTypeSpec } from './api/types'
+import type {
+  DesignDocument,
+  MutationResult,
+  PagesState,
+  ProjectSummary,
+  RecentProject,
+  SizeLimitsPayload,
+  WidgetTypeSpec,
+} from './api/types'
 import { Canvas } from './components/Canvas'
 import { DirectoryPicker } from './components/DirectoryPicker'
 import { ObjectHierarchy } from './components/ObjectHierarchy'
@@ -156,6 +164,27 @@ export default function App() {
     })
   }
 
+  const handleSetLayoutAlign = (nodeId: string, align: string | null) => {
+    void runAction(async () => {
+      await api.setLayoutAlign(nodeId, align)
+      await refreshDocument()
+    })
+  }
+
+  const handleSetLayoutJustify = (nodeId: string, justify: string | null) => {
+    void runAction(async () => {
+      await api.setLayoutJustify(nodeId, justify)
+      await refreshDocument()
+    })
+  }
+
+  const handleSetSizeLimits = (nodeId: string, limits: SizeLimitsPayload) => {
+    void runAction(async () => {
+      await api.setSizeLimits(nodeId, limits)
+      await refreshDocument()
+    })
+  }
+
   const handleSetLocked = (nodeId: string, locked: boolean) => {
     void runAction(async () => {
       await api.setLocked(nodeId, locked)
@@ -289,6 +318,9 @@ export default function App() {
               onSetLayoutMode={handleSetLayoutMode}
               onSetLayoutSpacing={handleSetLayoutSpacing}
               onSetLayoutMargin={handleSetLayoutMargin}
+              onSetLayoutAlign={handleSetLayoutAlign}
+              onSetLayoutJustify={handleSetLayoutJustify}
+              onSetSizeLimits={handleSetSizeLimits}
             />
           </div>
         </div>

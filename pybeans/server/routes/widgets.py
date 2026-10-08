@@ -78,6 +78,24 @@ class SetLayoutMarginRequest(BaseModel):
     margin: int | None
 
 
+class SetLayoutAlignRequest(BaseModel):
+    align: str | None
+
+
+class SetLayoutJustifyRequest(BaseModel):
+    justify: str | None
+
+
+class SetSizeLimitsRequest(BaseModel):
+    """Phase 13 Unit 4: all four limits, null = no limit. Full replace --
+    a missing key is null, not "leave unchanged" (see
+    ProjectSession.set_size_limits for why this is one request)."""
+    min_width: float | None = None
+    max_width: float | None = None
+    min_height: float | None = None
+    max_height: float | None = None
+
+
 def _session(request: Request):
     return request.app.state.session
 
@@ -187,6 +205,29 @@ def set_layout_spacing(node_id: str, body: SetLayoutSpacingRequest, request: Req
 def set_layout_margin(node_id: str, body: SetLayoutMarginRequest, request: Request) -> dict[str, Any]:
     """Phase 13 Unit 2."""
     node = _session(request).set_layout_margin(node_id, body.margin)
+    return node.to_dict()
+
+
+@router.patch("/{node_id}/layout-align")
+def set_layout_align(node_id: str, body: SetLayoutAlignRequest, request: Request) -> dict[str, Any]:
+    """Phase 13 Unit 3."""
+    node = _session(request).set_layout_align(node_id, body.align)
+    return node.to_dict()
+
+
+@router.patch("/{node_id}/layout-justify")
+def set_layout_justify(node_id: str, body: SetLayoutJustifyRequest, request: Request) -> dict[str, Any]:
+    """Phase 13 Unit 3."""
+    node = _session(request).set_layout_justify(node_id, body.justify)
+    return node.to_dict()
+
+
+@router.patch("/{node_id}/size-limits")
+def set_size_limits(node_id: str, body: SetSizeLimitsRequest, request: Request) -> dict[str, Any]:
+    """Phase 13 Unit 4."""
+    node = _session(request).set_size_limits(
+        node_id, body.min_width, body.max_width, body.min_height, body.max_height,
+    )
     return node.to_dict()
 
 

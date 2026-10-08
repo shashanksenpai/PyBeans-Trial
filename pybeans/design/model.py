@@ -18,6 +18,8 @@ import uuid
 from dataclasses import dataclass, field, asdict
 from typing import Any, Iterator
 
+from .size_limits import clamp_size
+
 
 class DesignError(Exception):
     """Raised for structurally invalid operations on the design tree."""
@@ -49,6 +51,22 @@ class WidgetNode:
     # apply_layout() and codegen so the two can never disagree.
     layout_spacing: int | None = None
     layout_margin: int | None = None
+    # Phase 13 Unit 3: flexbox-style alignment for "vertical"/"horizontal"
+    # containers. layout_align is the cross axis ("stretch" | "start" |
+    # "center" | "end"), layout_justify the main axis ("start" |
+    # "center" | "end" | "space_between"). None means the default
+    # (stretch / start), resolved via layout_engine.resolve_align()/
+    # resolve_justify() -- shared by apply_layout() and codegen.
+    layout_align: str | None = None
+    layout_justify: str | None = None
+    # Phase 13 Unit 4: optional per-widget size limits, None = no limit.
+    # Always read through size_limits.resolve_limits()/clamp_size() --
+    # shared by resize_widget(), apply_layout() and codegen so every
+    # consumer resolves a missing/corrupt value identically.
+    min_width: float | None = None
+    max_width: float | None = None
+    min_height: float | None = None
+    max_height: float | None = None
     # Phase 10 Round 2: browser-only canvas lock (prevents drag/resize,
     # still selectable/toggleable). No desktop equivalent exists to
     # mirror -- this is a new concept, not a port.
@@ -74,6 +92,12 @@ class WidgetNode:
             "layout_mode": self.layout_mode,
             "layout_spacing": self.layout_spacing,
             "layout_margin": self.layout_margin,
+            "layout_align": self.layout_align,
+            "layout_justify": self.layout_justify,
+            "min_width": self.min_width,
+            "max_width": self.max_width,
+            "min_height": self.min_height,
+            "max_height": self.max_height,
             "locked": self.locked,
             "properties": dict(self.properties),
             "children": [c.to_dict() for c in self.children],
@@ -92,6 +116,12 @@ class WidgetNode:
             layout_mode=payload.get("layout_mode"),
             layout_spacing=payload.get("layout_spacing"),
             layout_margin=payload.get("layout_margin"),
+            layout_align=payload.get("layout_align"),
+            layout_justify=payload.get("layout_justify"),
+            min_width=payload.get("min_width"),
+            max_width=payload.get("max_width"),
+            min_height=payload.get("min_height"),
+            max_height=payload.get("max_height"),
             locked=payload.get("locked", False),
             properties=dict(payload.get("properties", {})),
             nav_target_page_id=payload.get("nav_target_page_id"),
@@ -199,8 +229,10 @@ class DesignDocument:
     def resize_widget(self, node_id: str, new_width: float, new_height: float) -> None:
         node = self.find(node_id)
         MIN_SIZE = 8.0
-        node.width = max(MIN_SIZE, new_width)
-        node.height = max(MIN_SIZE, new_height)
+        # Phase 13 Unit 4: the node's own min/max limits are applied
+        # after the 8px backstop floor (and win over it, so a max below
+        # 8 is honored rather than silently ignored).
+        node.width, node.height = clamp_size(node, max(MIN_SIZE, new_width), max(MIN_SIZE, new_height))
 
     def reparent_widget(self, node_id: str, new_parent_id: str, index: int | None = None) -> None:
         """FR-012: widgets shall be reordered within the hierarchy (and may move between containers)."""

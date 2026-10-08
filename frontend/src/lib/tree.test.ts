@@ -6,7 +6,8 @@ function makeNode(overrides: Partial<WidgetNode> = {}): WidgetNode {
   return {
     node_id: 'n1', widget_type: 'QPushButton', object_name: 'button1',
     x: 0, y: 0, width: 100, height: 30, visible: true, layout_mode: null,
-    layout_spacing: null, layout_margin: null,
+    layout_spacing: null, layout_margin: null, layout_align: null, layout_justify: null,
+    min_width: null, max_width: null, min_height: null, max_height: null,
     locked: false, properties: {}, children: [], nav_target_page_id: null,
     ...overrides,
   }

@@ -37,10 +37,25 @@ export interface WidgetNode {
   layout_mode: string | null
   layout_spacing: number | null
   layout_margin: number | null
+  layout_align: string | null
+  layout_justify: string | null
+  min_width: number | null
+  max_width: number | null
+  min_height: number | null
+  max_height: number | null
   locked: boolean
   properties: Record<string, unknown>
   children: WidgetNode[]
   nav_target_page_id: string | null
+}
+
+/** Phase 13 Unit 4: the PATCH /widgets/{id}/size-limits body -- all four
+ * limits, null = no limit (a full replace, not a partial update). */
+export interface SizeLimitsPayload {
+  min_width: number | null
+  max_width: number | null
+  min_height: number | null
+  max_height: number | null
 }
 
 export interface DesignDocument {

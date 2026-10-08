@@ -50,8 +50,16 @@ from dataclasses import dataclass, field
 
 from ..design import theme
 from ..design.color_utils import readable_text_color
-from ..design.layout_engine import resolve_margin, resolve_spacing
+from ..design.layout_engine import (
+    DEFAULT_JUSTIFY,
+    JUSTIFY_VALUES,
+    resolve_align,
+    resolve_justify,
+    resolve_margin,
+    resolve_spacing,
+)
 from ..design.model import DesignDocument, WidgetNode
+from ..design.size_limits import resolve_limits
 from ..design.widget_registry import get_spec
 
 _MAX_IMPORT_LINE = 99
@@ -142,6 +150,13 @@ _LAYOUT_CLASS = {
     "horizontal": "QHBoxLayout",
     "grid": "QGridLayout",
     "form": "QFormLayout",
+}
+# Phase 13 Unit 3: cross-axis alignment -> the Qt.AlignmentFlag name, per
+# linear mode. "stretch" is deliberately absent: it is plain addWidget(),
+# exactly what was emitted before this unit.
+_CROSS_ALIGN_FLAG = {
+    "vertical": {"start": "AlignLeft", "center": "AlignHCenter", "end": "AlignRight"},
+    "horizontal": {"start": "AlignTop", "center": "AlignVCenter", "end": "AlignBottom"},
 }
 
 
@@ -402,6 +417,32 @@ def _emit_layout_setup(base_name: str, node: WidgetNode, ref: str, ctx: _GenCont
     return layout_var, lines
 
 
+def _size_limit_statements(node: WidgetNode, ident: str) -> list[str]:
+    """Phase 13 Unit 4: the widget's own min/max width-height as real Qt
+    limits. Qt layouts and setGeometry() both honor these natively, so
+    the generated app respects them at runtime too (unlike an aspect
+    ratio, which Qt has no widget-level property for). Resolved through
+    the same resolve_limits() the layout engine uses, so a corrupt stored
+    value degrades identically in both, and a widget with no limits emits
+    nothing -- default output is byte-identical to before this unit.
+
+    Emitted BEFORE a linear container's per-child setFixedWidth/Height
+    pin (Unit 3's _emit_linear_placement, which runs later), so for an
+    explicitly aligned child the pin wins: such a child is fixed at its
+    design size, which the model already keeps inside these limits."""
+    limits = resolve_limits(node)
+    lines: list[str] = []
+    for setter, value in (
+        ("setMinimumWidth", limits.min_width),
+        ("setMaximumWidth", limits.max_width),
+        ("setMinimumHeight", limits.min_height),
+        ("setMaximumHeight", limits.max_height),
+    ):
+        if value is not None:
+            lines.append(f"self.{ident}.{setter}({round(value)})")
+    return lines
+
+
 def _emit_subtree(node: WidgetNode, parent_ref: str, ctx: _GenContext) -> list[str]:
     """Emits construction of `node` (parented to `parent_ref`) plus its own children."""
     ident = ctx.idents[node.node_id]
@@ -414,6 +455,7 @@ def _emit_subtree(node: WidgetNode, parent_ref: str, ctx: _GenContext) -> list[s
     ]
     lines.extend(_type_specific_extras(node.widget_type, ident, ctx))
     lines.extend(_property_statements(node, ident, ctx))
+    lines.extend(_size_limit_statements(node, ident))
     if not node.visible:
         lines.append(f"self.{ident}.setVisible(False)")
     lines.append("")
@@ -427,6 +469,54 @@ def _emit_subtree(node: WidgetNode, parent_ref: str, ctx: _GenContext) -> list[s
     else:
         lines.extend(_emit_children(node, self_ref, None, ctx))
 
+    return lines
+
+
+def _emit_linear_placement(
+    container: WidgetNode, visible_children: list[WidgetNode], layout_var: str, ctx: _GenContext,
+) -> list[str]:
+    """Phase 13 Unit 3: adds a "vertical"/"horizontal" container's
+    children to its layout, honoring layout_align/layout_justify through
+    the same resolve_align()/resolve_justify() helpers apply_layout()
+    uses.
+
+    Main axis ("justify") is expressed with addStretch(1) -- Qt's boxes
+    have no space-between mode. Stretches are always emitted for the
+    default ("start") too, not just the explicit values: probed against
+    a real QVBoxLayout, with no stretch Qt spreads non-expanding
+    children across spare room instead of packing them at the top the
+    way the canvas shows them. Cross axis ("align"): anything but
+    "stretch" passes a Qt.AlignmentFlag and pins that axis' size to the
+    design geometry (setFixedWidth/Height) -- an aligned child is
+    otherwise sized by Qt's size hint, not by the width/height the
+    designer actually set, which would break WYSIWYG for exactly the
+    children the user chose to align."""
+    if not visible_children:
+        return []
+    mode = container.layout_mode
+    justify = resolve_justify(container)
+    if justify not in JUSTIFY_VALUES:  # hand-edited/corrupt file: degrade, never crash codegen
+        justify = DEFAULT_JUSTIFY
+    flag = _CROSS_ALIGN_FLAG[mode].get(resolve_align(container))  # None => stretch
+    fixed_setter = "setFixedWidth" if mode == "vertical" else "setFixedHeight"
+    stretch = f"self.{layout_var}.addStretch(1)"
+
+    lines: list[str] = []
+    if justify in ("center", "end"):
+        lines.append(stretch)
+    for index, child in enumerate(visible_children):
+        if justify == "space_between" and index > 0:
+            lines.append(stretch)
+        ref = f"self.{ctx.idents[child.node_id]}"
+        if flag is None:
+            lines.append(f"self.{layout_var}.addWidget({ref})")
+        else:
+            ctx.needs_qt_core = True
+            size = child.width if mode == "vertical" else child.height
+            lines.append(f"{ref}.{fixed_setter}({round(size)})")
+            lines.append(f"self.{layout_var}.addWidget({ref}, 0, Qt.AlignmentFlag.{flag})")
+    if justify in ("start", "center") or (justify == "space_between" and len(visible_children) == 1):
+        lines.append(stretch)
     return lines
 
 
@@ -451,8 +541,7 @@ def _emit_children(container: WidgetNode, container_ref: str, layout_var: str | 
         lines.extend(_emit_subtree(child, container_ref, ctx))
 
     if mode in ("vertical", "horizontal"):
-        for child in visible_children:
-            lines.append(f"self.{layout_var}.addWidget(self.{ctx.idents[child.node_id]})")
+        lines.extend(_emit_linear_placement(container, visible_children, layout_var, ctx))
     elif mode == "grid":
         if visible_children:
             margin = resolve_margin(container)

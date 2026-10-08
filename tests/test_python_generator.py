@@ -181,6 +181,136 @@ class LayoutSpacingAndMargin(unittest.TestCase):
         self.assertIn("self.root_layout.setSpacing(8)", result.source)
 
 
+def _aligned_root(mode: str = "vertical", align: str | None = None, justify: str | None = None, count: int = 3):
+    """A root container (form-sized 400x300) with `count` 100x30 buttons
+    named first/second/third, for the Phase 13 Unit 3 emission tests."""
+    doc = DesignDocument(form_width=400, form_height=300)
+    doc.root.layout_mode = mode
+    doc.root.layout_align = align
+    doc.root.layout_justify = justify
+    nodes = [
+        add(doc, "QPushButton", 0, 0, 100, 30, object_name=name, overrides={"text": name})
+        for name in ("first", "second", "third")[:count]
+    ]
+    return doc, nodes
+
+
+def _layout_calls(source: str) -> list[str]:
+    """The root layout's placement calls and fixed-size pins, in emitted order."""
+    return [
+        line.strip() for line in source.splitlines()
+        if "root_layout.add" in line or ".setFixed" in line
+    ]
+
+
+class LinearJustifyEmission(unittest.TestCase):
+    """Phase 13 Unit 3: layout_justify -> addStretch placement. Probed
+    against a real QVBoxLayout first: with no stretch at all Qt spreads
+    non-expanding children out, so even the default ("start") must emit
+    a trailing stretch to match what the canvas shows."""
+
+    STRETCH = "self.root_layout.addStretch(1)"
+
+    def _calls(self, justify: str | None, count: int = 3, mode: str = "vertical") -> list[str]:
+        doc, _ = _aligned_root(mode=mode, justify=justify, count=count)
+        result = generate_ui_module(doc)
+        compile(result.source, "<generated>", "exec")
+        return _layout_calls(result.source)
+
+    def _add(self, name: str) -> str:
+        return f"self.root_layout.addWidget(self.{name})"
+
+    def test_unset_behaves_as_start_with_a_trailing_stretch(self) -> None:
+        self.assertEqual(
+            self._calls(None),
+            [self._add("first"), self._add("second"), self._add("third"), self.STRETCH],
+        )
+        self.assertEqual(self._calls("start"), self._calls(None))
+
+    def test_center_stretches_both_ends(self) -> None:
+        self.assertEqual(
+            self._calls("center"),
+            [self.STRETCH, self._add("first"), self._add("second"), self._add("third"), self.STRETCH],
+        )
+
+    def test_end_stretches_only_before(self) -> None:
+        self.assertEqual(
+            self._calls("end"),
+            [self.STRETCH, self._add("first"), self._add("second"), self._add("third")],
+        )
+
+    def test_space_between_stretches_only_between_children(self) -> None:
+        self.assertEqual(
+            self._calls("space_between"),
+            [self._add("first"), self.STRETCH, self._add("second"), self.STRETCH, self._add("third")],
+        )
+
+    def test_space_between_with_a_single_child_falls_back_to_start(self) -> None:
+        self.assertEqual(self._calls("space_between", count=1), [self._add("first"), self.STRETCH])
+
+    def test_horizontal_uses_the_same_stretch_placement(self) -> None:
+        self.assertEqual(
+            self._calls("end", mode="horizontal"),
+            [self.STRETCH, self._add("first"), self._add("second"), self._add("third")],
+        )
+
+    def test_hidden_children_are_not_added_and_get_no_stretch(self) -> None:
+        doc, nodes = _aligned_root(justify="space_between")
+        nodes[1].visible = False
+        calls = _layout_calls(generate_ui_module(doc).source)
+        self.assertEqual(calls, [self._add("first"), self.STRETCH, self._add("third")])
+
+    def test_an_unknown_justify_value_degrades_to_the_default_instead_of_crashing(self) -> None:
+        self.assertEqual(self._calls("spread"), self._calls(None))
+
+    def test_a_grid_container_ignores_justify(self) -> None:
+        doc, _ = _aligned_root(mode="grid", justify="center")
+        source = generate_ui_module(doc).source
+        self.assertNotIn("addStretch", source)
+
+
+class LinearAlignEmission(unittest.TestCase):
+    """Phase 13 Unit 3: layout_align -> Qt alignment flag plus a fixed
+    cross-axis size pinned to the design geometry (an aligned child is
+    otherwise sized by Qt's size hint, not the designed width/height)."""
+
+    def _source(self, align: str | None, mode: str = "vertical") -> str:
+        doc, _ = _aligned_root(mode=mode, align=align, justify="start", count=1)
+        source = generate_ui_module(doc).source
+        compile(source, "<generated>", "exec")
+        return source
+
+    def test_vertical_center_pins_the_width_and_centers_horizontally(self) -> None:
+        source = self._source("center")
+        self.assertIn("self.first.setFixedWidth(100)", source)
+        self.assertIn("self.root_layout.addWidget(self.first, 0, Qt.AlignmentFlag.AlignHCenter)", source)
+        self.assertIn("from PySide6.QtCore import Qt", source)
+
+    def test_vertical_start_and_end_flags(self) -> None:
+        self.assertIn("Qt.AlignmentFlag.AlignLeft)", self._source("start"))
+        self.assertIn("Qt.AlignmentFlag.AlignRight)", self._source("end"))
+
+    def test_horizontal_pins_the_height_and_uses_top_center_bottom_flags(self) -> None:
+        source = self._source("end", mode="horizontal")
+        self.assertIn("self.first.setFixedHeight(30)", source)
+        self.assertNotIn("setFixedWidth", source)
+        self.assertIn("Qt.AlignmentFlag.AlignBottom)", source)
+        self.assertIn("Qt.AlignmentFlag.AlignTop)", self._source("start", mode="horizontal"))
+        self.assertIn("Qt.AlignmentFlag.AlignVCenter)", self._source("center", mode="horizontal"))
+
+    def test_stretch_and_unset_emit_plain_add_widget_with_no_size_pin(self) -> None:
+        for align in (None, "stretch"):
+            source = self._source(align)
+            self.assertIn("self.root_layout.addWidget(self.first)", source)
+            self.assertNotIn("setFixed", source)
+            self.assertNotIn("addWidget(self.first, 0,", source)
+
+    def test_an_unknown_align_value_degrades_to_stretch(self) -> None:
+        source = self._source("diagonal")
+        self.assertIn("self.root_layout.addWidget(self.first)", source)
+        self.assertNotIn("setFixed", source)
+
+
 class SnakeCaseConversion(unittest.TestCase):
     def test_simple(self) -> None:
         self.assertEqual(to_snake_case("MainWindow"), "main_window")
@@ -275,6 +405,60 @@ class TextReadability(unittest.TestCase):
     def test_explicit_text_color_with_no_background_still_applies(self) -> None:
         source = self._generate({"text_color": "#ff00ff"})
         self.assertIn("QPushButton { color: #ff00ff; }", source)
+
+
+class SizeLimitEmission(unittest.TestCase):
+    """Phase 13 Unit 4: a widget's min/max width-height become real Qt
+    setMinimum*/setMaximum* calls (Qt layouts and setGeometry honor them
+    natively); a widget without limits emits nothing at all."""
+
+    @staticmethod
+    def _source(root_layout: str | None = None, align: str | None = None, **limits) -> str:
+        doc = DesignDocument(form_width=400, form_height=300)
+        doc.root.layout_mode = root_layout
+        doc.root.layout_align = align
+        node = add(doc, "QPushButton", 10, 10, 100, 30, object_name="btn", overrides={"text": "btn"})
+        for key, value in limits.items():
+            setattr(node, key, value)
+        source = generate_ui_module(doc).source
+        compile(source, "<generated>", "exec")
+        return source
+
+    def test_all_four_limits_are_emitted_as_qt_setters(self) -> None:
+        source = self._source(min_width=50, max_width=200, min_height=20, max_height=80)
+        self.assertIn("self.btn.setMinimumWidth(50)", source)
+        self.assertIn("self.btn.setMaximumWidth(200)", source)
+        self.assertIn("self.btn.setMinimumHeight(20)", source)
+        self.assertIn("self.btn.setMaximumHeight(80)", source)
+
+    def test_only_the_limits_that_are_set_are_emitted(self) -> None:
+        source = self._source(max_width=150)
+        self.assertIn("self.btn.setMaximumWidth(150)", source)
+        for absent in ("setMinimumWidth", "setMinimumHeight", "setMaximumHeight"):
+            self.assertNotIn(absent, source)
+
+    def test_no_limits_means_output_is_unchanged(self) -> None:
+        source = self._source()
+        for absent in ("setMinimumWidth", "setMaximumWidth", "setMinimumHeight", "setMaximumHeight"):
+            self.assertNotIn(absent, source)
+
+    def test_limits_apply_in_a_layout_container_too(self) -> None:
+        source = self._source(root_layout="vertical", max_width=150)
+        self.assertIn("self.btn.setMaximumWidth(150)", source)
+
+    def test_an_aligned_childs_fixed_size_pin_comes_after_and_so_wins(self) -> None:
+        source = self._source(root_layout="vertical", align="center", max_width=150)
+        self.assertLess(source.index("setMaximumWidth(150)"), source.index("setFixedWidth(100)"))
+
+    def test_corrupt_stored_values_degrade_instead_of_crashing_codegen(self) -> None:
+        source = self._source(min_width="wide", max_width=-4, min_height=True)
+        for absent in ("setMinimumWidth", "setMaximumWidth", "setMinimumHeight"):
+            self.assertNotIn(absent, source)
+
+    def test_min_greater_than_max_resolves_like_the_layout_engine(self) -> None:
+        source = self._source(min_width=200, max_width=100)
+        self.assertIn("self.btn.setMinimumWidth(200)", source)
+        self.assertIn("self.btn.setMaximumWidth(200)", source)  # the max is raised to meet the min
 
 
 if __name__ == "__main__":

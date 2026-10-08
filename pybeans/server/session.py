@@ -32,8 +32,9 @@ from ..core.pages import PageEntry, pages_from_data
 from ..core.project import Project, ProjectError, ProjectManager, ProjectSettings
 from ..core.settings import AppSettings
 from ..database.manager import DatabaseManager
-from ..design.layout_engine import apply_layout
+from ..design.layout_engine import ALIGN_VALUES, ALIGNABLE_MODES, JUSTIFY_VALUES, apply_layout
 from ..design.model import DesignDocument, DesignError, WidgetNode
+from ..design.size_limits import clamp_size, validate_limits
 from ..design.undo_stack import UndoStack
 from ..design.widget_registry import get_spec
 
@@ -401,6 +402,68 @@ class ProjectSession:
         node.layout_margin = margin
         if node.layout_mode is not None:
             apply_layout(node)
+        self.commit_undo_snapshot()
+        return node
+
+    def set_layout_align(self, node_id: str, align: str | None) -> WidgetNode:
+        """Phase 13 Unit 3: cross-axis alignment ("stretch" | "start" |
+        "center" | "end"; None reverts to the default, stretch)."""
+        return self._set_layout_alignment(node_id, "layout_align", align, ALIGN_VALUES, "layout align")
+
+    def set_layout_justify(self, node_id: str, justify: str | None) -> WidgetNode:
+        """Phase 13 Unit 3: main-axis distribution ("start" | "center" |
+        "end" | "space_between"; None reverts to the default, start)."""
+        return self._set_layout_alignment(node_id, "layout_justify", justify, JUSTIFY_VALUES, "layout justify")
+
+    def _set_layout_alignment(
+        self, node_id: str, attribute: str, value: str | None, allowed: tuple[str, ...], label: str,
+    ) -> WidgetNode:
+        """Shared body of set_layout_align/set_layout_justify, same shape
+        as set_layout_spacing: container gate, validate (before mutating
+        anything), store, then re-run apply_layout() right away if a mode
+        that actually uses alignment is active -- grid/form store the
+        value but ignore it, so nothing is rearranged for them."""
+        node = self.document.find(node_id)
+        if not get_spec(node.widget_type).is_container:
+            raise SessionError(f"'{node.widget_type}' is not a container -- {label} only applies to containers.")
+        if value is not None and value not in allowed:
+            raise SessionError(f"Unsupported {label} '{value}'. Expected one of {allowed}.")
+        setattr(node, attribute, value)
+        if node.layout_mode in ALIGNABLE_MODES:
+            apply_layout(node)
+        self.commit_undo_snapshot()
+        return node
+
+    def set_size_limits(
+        self, node_id: str,
+        min_width: float | None, max_width: float | None, min_height: float | None, max_height: float | None,
+    ) -> WidgetNode:
+        """Phase 13 Unit 4: replaces all four of a widget's min/max
+        width-height limits at once (None = no limit on that side).
+
+        One request carries all four, unlike the one-field-per-setter
+        convention of set_layout_spacing and friends, because min <= max
+        is a cross-field rule: only a single atomic request can validate
+        the pair before anything is mutated (a rejected request changes
+        nothing -- asserted by a test). Applies to any widget type, not
+        just containers.
+
+        Side effects, mirroring set_layout_spacing's "visibly take
+        effect right away": the widget's current size is re-clamped into
+        the new limits, and if its parent has an active layout mode that
+        layout is re-applied (the widget's size just changed, so its
+        siblings' positions may need to). One undo snapshot for all of it."""
+        node = self.document.find(node_id)
+        try:
+            validate_limits(min_width, max_width, min_height, max_height)
+        except ValueError as exc:
+            raise SessionError(str(exc)) from exc
+        node.min_width, node.max_width = min_width, max_width
+        node.min_height, node.max_height = min_height, max_height
+        node.width, node.height = clamp_size(node, node.width, node.height)
+        parent = self.document.parent_of(node_id)
+        if parent is not None and parent.layout_mode is not None:
+            apply_layout(parent)
         self.commit_undo_snapshot()
         return node
 

@@ -357,6 +357,39 @@ explicitly **not** scheduled yet.
     beyond just the generated source text) and the usual live-`uvicorn`
     end-to-end check. See `docs/PROJECT_CONTEXT.md`'s Phase 13 entry
     for the full story.
+  - [x] **Unit 3 (verified/documented 2026-10-08)** — flexbox-style
+    cross-axis alignment (`layout_align`: stretch/start/center/end) and
+    main-axis distribution (`layout_justify`: start/center/end/
+    space_between) for vertical/horizontal containers, as real stored
+    `WidgetNode` fields flowing through both the one-shot canvas
+    rearrange (`layout_engine.py::_apply_linear`, shared by both linear
+    modes) and generated code (`addStretch(1)` for justify,
+    `Qt.AlignmentFlag` + fixed cross-axis size for align). Two new
+    single-field endpoints, direction-aware "Align"/"Distribute"
+    selects in the Property Inspector. Verified with a real-Qt parity
+    test that execs generated code, a live-`uvicorn` check, and the
+    suites growing 468 → 521 Python and 186 → 200 frontend tests. One pinned pre-existing gap: horizontal-container
+    default stretch doesn't fill height in real Qt for fixed-height
+    widgets like `QPushButton`. See `docs/PROJECT_CONTEXT.md`'s Phase 13
+    entry.
+  - [x] **Unit 4 (2026-10-08)** — per-widget min/max width-height
+    (`min_width`/`max_width`/`min_height`/`max_height`, any widget type,
+    `None` = no limit). One shared pure helper (`pybeans/design/
+    size_limits.py`) used by `resize_widget`, `apply_layout()` (children
+    clamped before measuring, stretch capped at max) and codegen (real
+    `setMinimum*/setMaximum*`, which Qt layouts and `setGeometry` honor
+    natively, so generated apps respect them too). One atomic endpoint
+    (`PATCH /widgets/{id}/size-limits`, all four fields) because
+    min <= max is a cross-field rule. `<Rnd>` gets the bounds for live
+    resize, re-clamped after grid snap; four blank-means-none Inspector
+    fields. Fixed a latent stale-Width/Height-input bug it exposed.
+    **First real-browser verification of Phase 13** (headless, real mouse
+    drags on the NW handle, with a control proving the gesture moves
+    anything): max held at exactly 150, min held at exactly 50, invalid
+    min > max rejected with no change, 0 console errors. Python 570 /
+    frontend 216 tests. **Remaining for Phase 13**: aspect-ratio locking
+    (Unit 5, editor-time only — Qt has no widget aspect property), live
+    canvas reflow, desktop UI for the Unit 1-4 controls.
 - [ ] **Phase 14 — Reusable Components**: master component + instances,
   variants, property overrides, slots — edit the master once, every
   instance updates.

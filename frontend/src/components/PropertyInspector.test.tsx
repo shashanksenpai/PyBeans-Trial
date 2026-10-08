@@ -26,6 +26,12 @@ function makeNode(overrides: Partial<WidgetNode> = {}): WidgetNode {
     layout_mode: null,
     layout_spacing: null,
     layout_margin: null,
+    layout_align: null,
+    layout_justify: null,
+    min_width: null,
+    max_width: null,
+    min_height: null,
+    max_height: null,
     locked: false,
     properties: { text: 'Click me' },
     children: [],
@@ -73,8 +79,11 @@ function renderWithSelection(node: WidgetNode, registry: WidgetTypeSpec[] = REGI
   const onSetLayoutMode = vi.fn()
   const onSetLayoutSpacing = vi.fn()
   const onSetLayoutMargin = vi.fn()
+  const onSetLayoutAlign = vi.fn()
+  const onSetLayoutJustify = vi.fn()
+  const onSetSizeLimits = vi.fn()
 
-  render(
+  const { unmount } = render(
     <SelectionProvider>
       <AutoSelect nodeId={node.node_id} />
       <PropertyInspector
@@ -87,10 +96,17 @@ function renderWithSelection(node: WidgetNode, registry: WidgetTypeSpec[] = REGI
         onSetLayoutMode={onSetLayoutMode}
         onSetLayoutSpacing={onSetLayoutSpacing}
         onSetLayoutMargin={onSetLayoutMargin}
+        onSetLayoutAlign={onSetLayoutAlign}
+        onSetLayoutJustify={onSetLayoutJustify}
+        onSetSizeLimits={onSetSizeLimits}
       />
     </SelectionProvider>,
   )
-  return { onRename, onSetProperty, onMoveWidget, onResizeWidget, onSetLayoutMode, onSetLayoutSpacing, onSetLayoutMargin }
+  return {
+    unmount, onRename, onSetProperty, onMoveWidget, onResizeWidget,
+    onSetLayoutMode, onSetLayoutSpacing, onSetLayoutMargin, onSetLayoutAlign, onSetLayoutJustify,
+    onSetSizeLimits,
+  }
 }
 
 describe('PropertyInspector', () => {
@@ -107,6 +123,9 @@ describe('PropertyInspector', () => {
           onSetLayoutMode={vi.fn()}
           onSetLayoutSpacing={vi.fn()}
           onSetLayoutMargin={vi.fn()}
+          onSetLayoutAlign={vi.fn()}
+          onSetLayoutJustify={vi.fn()}
+          onSetSizeLimits={vi.fn()}
         />
       </SelectionProvider>,
     )
@@ -205,6 +224,9 @@ describe('PropertyInspector', () => {
           onSetLayoutMode={vi.fn()}
           onSetLayoutSpacing={vi.fn()}
           onSetLayoutMargin={vi.fn()}
+          onSetLayoutAlign={vi.fn()}
+          onSetLayoutJustify={vi.fn()}
+          onSetSizeLimits={vi.fn()}
         />
       </SelectionProvider>,
     )
@@ -422,6 +444,169 @@ describe('PropertyInspector', () => {
       await userEvent.clear(field)
       await userEvent.tab()
       expect(onSetLayoutMargin).toHaveBeenCalledWith('n1', null)
+    })
+  })
+
+  // Phase 13 Unit 3: per-container alignment (Align = cross axis,
+  // Distribute = main axis), vertical/horizontal containers only.
+  describe('layout alignment', () => {
+    const CONTAINER_REGISTRY: WidgetTypeSpec[] = [
+      {
+        type_id: 'QFrame',
+        display_name: 'Frame',
+        category: 'Container',
+        default_size: [220, 160],
+        is_container: true,
+        property_specs: [],
+        signals: [],
+      },
+    ]
+    const containerWith = (overrides: Partial<WidgetNode>) =>
+      makeNode({ widget_type: 'QFrame', properties: {}, ...overrides })
+    const optionLabels = (select: HTMLElement) =>
+      within(select).getAllByRole('option').map((option) => option.textContent)
+
+    it('does not render with no layout mode, or for grid/form (no single main/cross axis)', () => {
+      for (const layout_mode of [null, 'grid', 'form']) {
+        const { unmount } = renderWithSelection(containerWith({ layout_mode }), CONTAINER_REGISTRY)
+        expect(screen.queryByLabelText('Align')).not.toBeInTheDocument()
+        expect(screen.queryByLabelText('Distribute')).not.toBeInTheDocument()
+        unmount()
+      }
+    })
+
+    it('does not render for a non-container widget type', () => {
+      renderWithSelection(makeNode({ layout_mode: 'vertical' }))
+      expect(screen.queryByLabelText('Align')).not.toBeInTheDocument()
+    })
+
+    it('renders for vertical and horizontal containers, showing the defaults when unset', () => {
+      for (const layout_mode of ['vertical', 'horizontal']) {
+        const { unmount } = renderWithSelection(containerWith({ layout_mode }), CONTAINER_REGISTRY)
+        expect(screen.getByLabelText('Align')).toHaveValue('stretch')
+        expect(screen.getByLabelText('Distribute')).toHaveValue('start')
+        unmount()
+      }
+    })
+
+    it('reflects the node\'s stored values', () => {
+      renderWithSelection(containerWith({ layout_mode: 'vertical', layout_align: 'center', layout_justify: 'space_between' }), CONTAINER_REGISTRY)
+      expect(screen.getByLabelText('Align')).toHaveValue('center')
+      expect(screen.getByLabelText('Distribute')).toHaveValue('space_between')
+    })
+
+    it('labels the options by direction -- Top/Bottom for a vertical stack, Left/Right for a horizontal one', () => {
+      const { unmount } = renderWithSelection(containerWith({ layout_mode: 'vertical' }), CONTAINER_REGISTRY)
+      expect(optionLabels(screen.getByLabelText('Align'))).toEqual(['Stretch', 'Left', 'Center', 'Right'])
+      expect(optionLabels(screen.getByLabelText('Distribute'))).toEqual(['Top', 'Center', 'Bottom', 'Space Between'])
+      unmount()
+
+      renderWithSelection(containerWith({ layout_mode: 'horizontal' }), CONTAINER_REGISTRY)
+      expect(optionLabels(screen.getByLabelText('Align'))).toEqual(['Stretch', 'Top', 'Center', 'Bottom'])
+      expect(optionLabels(screen.getByLabelText('Distribute'))).toEqual(['Left', 'Center', 'Right', 'Space Between'])
+    })
+
+    it('picking an Align option commits the stored (axis-relative) value immediately', async () => {
+      const { onSetLayoutAlign } = renderWithSelection(containerWith({ layout_mode: 'vertical' }), CONTAINER_REGISTRY)
+      await userEvent.selectOptions(screen.getByLabelText('Align'), 'Right')
+      expect(onSetLayoutAlign).toHaveBeenCalledWith('n1', 'end')
+    })
+
+    it('picking a Distribute option commits the stored value immediately', async () => {
+      const { onSetLayoutJustify } = renderWithSelection(containerWith({ layout_mode: 'horizontal' }), CONTAINER_REGISTRY)
+      await userEvent.selectOptions(screen.getByLabelText('Distribute'), 'Space Between')
+      expect(onSetLayoutJustify).toHaveBeenCalledWith('n1', 'space_between')
+    })
+
+    it('picking the default option commits null, so an untouched container stays unset in the file', async () => {
+      const { onSetLayoutAlign, onSetLayoutJustify } = renderWithSelection(
+        containerWith({ layout_mode: 'vertical', layout_align: 'center', layout_justify: 'end' }), CONTAINER_REGISTRY,
+      )
+      await userEvent.selectOptions(screen.getByLabelText('Align'), 'Stretch')
+      await userEvent.selectOptions(screen.getByLabelText('Distribute'), 'Top')
+      expect(onSetLayoutAlign).toHaveBeenCalledWith('n1', null)
+      expect(onSetLayoutJustify).toHaveBeenCalledWith('n1', null)
+    })
+  })
+
+  // Phase 13 Unit 4: optional min/max width-height for ANY widget type.
+  describe('size limits', () => {
+    const LABELS = ['Min Width', 'Max Width', 'Min Height', 'Max Height']
+
+    it('renders four blank "none" fields for any widget, container or not', () => {
+      renderWithSelection(makeNode()) // a plain button
+      for (const label of LABELS) {
+        const field = screen.getByLabelText(label)
+        expect(field).toHaveValue(null)
+        expect(field).toHaveAttribute('placeholder', 'none')
+      }
+    })
+
+    it('reflects the stored limits', () => {
+      renderWithSelection(makeNode({ min_width: 50, max_width: 200, min_height: 20, max_height: 80 }))
+      expect(LABELS.map((label) => (screen.getByLabelText(label) as HTMLInputElement).value)).toEqual(['50', '200', '20', '80'])
+    })
+
+    it('committing one field sends all four values, with only the edited one changed (a full replace)', async () => {
+      const { onSetSizeLimits } = renderWithSelection(makeNode({ min_width: 50, max_height: 80 }))
+      const field = screen.getByLabelText('Max Width')
+      await userEvent.type(field, '200')
+      expect(onSetSizeLimits).not.toHaveBeenCalled() // commits on blur, not per keystroke
+      await userEvent.tab()
+      expect(onSetSizeLimits).toHaveBeenCalledWith('n1', {
+        min_width: 50, max_width: 200, min_height: null, max_height: 80,
+      })
+    })
+
+    it('clearing a field commits null for that side only', async () => {
+      const { onSetSizeLimits } = renderWithSelection(makeNode({ min_width: 50, max_width: 200 }))
+      await userEvent.clear(screen.getByLabelText('Min Width'))
+      await userEvent.tab()
+      expect(onSetSizeLimits).toHaveBeenCalledWith('n1', {
+        min_width: null, max_width: 200, min_height: null, max_height: null,
+      })
+    })
+
+    it('blurring a field without changing it commits nothing', async () => {
+      const { onSetSizeLimits } = renderWithSelection(makeNode({ max_width: 200 }))
+      await userEvent.click(screen.getByLabelText('Max Width'))
+      await userEvent.tab()
+      expect(onSetSizeLimits).not.toHaveBeenCalled()
+    })
+
+    it('stays editable while the widget is locked (locked only blocks drag/resize), unlike Width/Height', () => {
+      renderWithSelection(makeNode({ locked: true }))
+      expect(screen.getByLabelText('Max Width')).toBeEnabled()
+      expect(screen.getByLabelText('Width')).toBeDisabled()
+    })
+
+    it('the Width/Height fields follow a size the server changed underneath them', () => {
+      // Setting a max re-clamps the selected widget's own size server-side;
+      // the uncontrolled Width input must show the new value, not the stale one.
+      const render1 = makeNode({ width: 300 })
+      const doc1 = { root: makeNode({ node_id: 'root', children: [render1] }) }
+      const props = {
+        registry: REGISTRY,
+        onRename: vi.fn(), onSetProperty: vi.fn(), onMoveWidget: vi.fn(), onResizeWidget: vi.fn(),
+        onSetLayoutMode: vi.fn(), onSetLayoutSpacing: vi.fn(), onSetLayoutMargin: vi.fn(),
+        onSetLayoutAlign: vi.fn(), onSetLayoutJustify: vi.fn(), onSetSizeLimits: vi.fn(),
+      }
+      const view = render(
+        <SelectionProvider>
+          <AutoSelect nodeId="n1" />
+          <PropertyInspector document={doc1} {...props} />
+        </SelectionProvider>,
+      )
+      expect(screen.getByLabelText('Width')).toHaveValue(300)
+
+      const doc2 = { root: makeNode({ node_id: 'root', children: [makeNode({ width: 150, max_width: 150 })] }) }
+      view.rerender(
+        <SelectionProvider>
+          <AutoSelect nodeId="n1" />
+          <PropertyInspector document={doc2} {...props} />
+        </SelectionProvider>,
+      )
+      expect(screen.getByLabelText('Width')).toHaveValue(150)
     })
   })
 })
